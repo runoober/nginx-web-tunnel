@@ -1,0 +1,14 @@
+{
+  ".url": {
+    "nginx-tunnel.main": {
+      "title": "nginx-tunnel",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/nginx-tunnel",
+      "gatewaySocket": "app.sock",
+      "url": "/app/nginx-tunnel/",
+      "allUsers": false
+    }
+  }
+}

@@ -1,0 +1,177 @@
+diff --git a/internal/httpapi/http.go b/internal/httpapi/http.go
+index e4cb2ac..d83ca0b 100644
+--- a/internal/httpapi/http.go
++++ b/internal/httpapi/http.go
+@@ -49,6 +49,10 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		a.serveGatewayProxy(w, r)
+ 		return
+ 	}
++	if r.URL.Path == gatewayPrefix+"/tunnel" || strings.HasPrefix(r.URL.Path, gatewayPrefix+"/tunnel/") {
++		a.serveTunnelProxy(w, r)
++		return
++	}
+ 	a.setSecurityHeaders(w)
+ 	if strings.HasPrefix(r.URL.Path, "/internal/basic-auth/") {
+ 		a.handleInternalBasicAuth(w, r)
+diff --git a/internal/httpapi/tunnel_proxy.go b/internal/httpapi/tunnel_proxy.go
+new file mode 100644
+index 0000000..d0e0d57
+--- /dev/null
++++ b/internal/httpapi/tunnel_proxy.go
+@@ -0,0 +1,60 @@
++package httpapi
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"net/http/httputil"
++	"os"
++	"strings"
++	"time"
++)
++
++// tunnelProxyPrefix is the same-origin path under the fnOS gateway that serves
++// the embedded Cloudflare Tunnel panel.
++const tunnelProxyPrefix = gatewayPrefix + "/tunnel"
++
++// tunnelSocketPath resolves the unix socket of the embedded cloudflare-tunnel
++// server. cmd/main exports NGINX_WEB_TUNNEL_SOCKET at start; the fallback
++// keeps standalone/dev runs pointing at the conventional location.
++func tunnelSocketPath() string {
++	if p := strings.TrimSpace(os.Getenv("NGINX_WEB_TUNNEL_SOCKET")); p != "" {
++		return p
++	}
++	return "/var/apps/nginx-tunnel/var/run/cloudflare-tunnel.sock"
++}
++
++// serveTunnelProxy forwards /app/nginx-tunnel/tunnel/* requests to the tunnel
++// server over its unix socket, stripping the prefix so the tunnel server sees
++// root-level paths ("/", "/assets/...", "/api/v1/..."). SSE is streamed
++// immediately via FlushInterval < 0.
++func (a *API) serveTunnelProxy(w http.ResponseWriter, r *http.Request) {
++	socketPath := tunnelSocketPath()
++	if _, err := os.Stat(socketPath); err != nil {
++		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Cloudflare Tunnel 服务未运行或未启用"})
++		return
++	}
++	proxy := &httputil.ReverseProxy{
++		Director: func(req *http.Request) {
++			req.URL.Scheme = "http"
++			req.URL.Host = "cloudflare-tunnel"
++			req.Host = "cloudflare-tunnel"
++			rest := strings.TrimPrefix(req.URL.Path, tunnelProxyPrefix)
++			if rest == "" {
++				rest = "/"
++			}
++			req.URL.Path = rest
++		},
++		Transport: &http.Transport{
++			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++				return net.Dial("unix", socketPath)
++			},
++			ResponseHeaderTimeout: 30 * time.Second,
++		},
++		FlushInterval: -1,
++		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
++			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "Cloudflare Tunnel 服务连接失败: " + err.Error()})
++		},
++	}
++	proxy.ServeHTTP(w, r)
++}
+diff --git a/web/src/App.vue b/web/src/App.vue
+index a62fac1..5e93d3d 100644
+--- a/web/src/App.vue
++++ b/web/src/App.vue
+@@ -109,7 +109,8 @@ type SidebarIconName =
+   | "backup"
+   | "history"
+   | "config"
+-  | "settings";
++  | "settings"
++  | "tunnel";
+ const pages: { id: Page; icon: SidebarIconName; label: string; subtitle: string; groupLabel?: string }[] = [
+   {
+     id: "dashboard",
+@@ -157,6 +158,13 @@ const pages: { id: Page; icon: SidebarIconName; label: string; subtitle: string;
+     subtitle: "通过飞牛访问域名按路径转发 HTTP 服务",
+     groupLabel: "网关",
+   },
++  {
++    id: "tunnel",
++    icon: "tunnel",
++    label: "Cloudflare Tunnel",
++    subtitle: "管理 Cloudflare 内网穿透隧道与路由",
++    groupLabel: "网关",
++  },
+   {id:"topology",icon:"stream",label:"网络拓扑",subtitle:"查看代理流量与活动访客", groupLabel: "监控分析" },
+   { id: "errors", icon: "requests", label: "请求分析", subtitle: "分析 HTTP / HTTPS 请求、性能与异常" },
+   {
+@@ -185,7 +193,8 @@ const pages: { id: Page; icon: SidebarIconName; label: string; subtitle: string;
+     subtitle: "调整默认端口与历史保留策略",
+   },
+ ];
+-const platformPages = computed(() => pages.filter(item => item.id !== "gateway" || fnosMode));
++const platformPages = computed(() => pages.filter(item => (item.id !== "gateway" && item.id !== "tunnel") || fnosMode));
++const tunnelEmbedSrc = "/app/nginx-tunnel/tunnel/";
+ const page = ref<Page>("dashboard"),
+   overview = ref<Overview | null>(null),
+   state = ref<State | null>(null),
+@@ -1405,6 +1414,9 @@ onBeforeUnmount(() => {
+           />
+           <WAFPage ref="wafEditor" @import-config="importing=true" @export-config="(id,name)=>previewForm('waf',id,name)" v-else-if="page === 'waf'" :state="state" :busy="busy" @refresh="loadCore(true)" @apply="applyConfiguration" />
+           <NetworkTopology v-else-if="page === 'topology'" />
++          <template v-else-if="page === 'tunnel'">
++            <iframe class="tunnel-embed" :src="tunnelEmbedSrc" title="Cloudflare Tunnel"></iframe>
++          </template>
+           <ErrorDetailsPage v-else-if="page === 'errors'"
+             :overview="overview" :busy="busy" :updated-at="state.updated_at"
+             :initial-minutes="errorScope.minutes" :initial-rule="errorScope.rule"
+@@ -2057,7 +2069,9 @@ onBeforeUnmount(() => {
+ .rate-limit-manager-header p { margin: 0; color: var(--muted); font-size: 13px; }
+ .rate-limit-manager-header .icon-button { width: 30px; height: 30px; }
+ .rate-limit-manager-body { min-height: 0; overflow: hidden; }
++.tunnel-embed { width: 100%; height: calc(100vh - 40px); min-height: 480px; border: none; border-radius: 12px; background: var(--surface-solid, #fff); }
+ @media (max-width: 720px) {
++  .tunnel-embed { height: calc(100vh - 96px); min-height: 360px; border-radius: 8px; }
+   .rate-limit-manager-backdrop { padding: 10px; }
+   .rate-limit-manager-header > div { display: grid; gap: 3px; }
+   .rate-limit-manager-body { min-height: 0; }
+diff --git a/web/src/components/SidebarIcon.vue b/web/src/components/SidebarIcon.vue
+index 517e139..b06571f 100644
+--- a/web/src/components/SidebarIcon.vue
++++ b/web/src/components/SidebarIcon.vue
+@@ -14,7 +14,8 @@ defineProps<{
+     | "backup"
+     | "history"
+     | "config"
+-    | "settings";
++    | "settings"
++    | "tunnel";
+ }>();
+ </script>
+ 
+@@ -89,6 +90,11 @@ defineProps<{
+       <path d="m15.5 19-.4 2.5 1.9-1 1.9 1-.4-2.5" />
+     </g>
+ 
++    <g v-else-if="name === 'tunnel'">
++      <path d="M6.8 18a4.3 4.3 0 1 1 .6-8.55A6 6 0 0 1 19 10.7a3.9 3.9 0 0 1-.9 7.3" />
++      <path d="M12 21v-7m-2.6 2.6L12 14l2.6 2.6" />
++    </g>
++
+     <g v-else-if="name === 'logs'">
+       <rect x="3" y="3" width="18" height="18" rx="1.5" />
+       <path d="m6.5 8 2.5 2.3-2.5 2.3M11.5 13h5.5M6.5 17h10.5" />
+diff --git a/web/src/types.ts b/web/src/types.ts
+index ec1dd64..26c720a 100644
+--- a/web/src/types.ts
++++ b/web/src/types.ts
+@@ -6,6 +6,7 @@ export type Page =
+   | "backup"
+   | "rules"
+   | "gateway"
++  | "tunnel"
+   | "streams"
+   | "upstreams"
+   | "auth-profiles"

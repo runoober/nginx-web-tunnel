@@ -1,0 +1,17 @@
+appname                    = nginx-tunnel
+version                    = @PACKAGE_VERSION@
+display_name               = nginx-tunnel
+desc                       = nginx-tunnel 可视化管理 Nginx，内置 Cloudflare Tunnel 管理。反向代理 / 证书 / 流量监控 + 隧道 / ingress 规则 / cloudflared 守护，统一从左侧面板进入。<br>• <strong>Nginx 管理</strong>：HTTP/HTTPS 反向代理、TCP/UDP 转发、ACME 证书、负载均衡与运行分析。<br>• <strong>Cloudflare Tunnel</strong>：账号与令牌管理、隧道创建、ingress 路由、自动 CNAME、cloudflared 进程守护。<br>• <strong>统一入口</strong>：tunnel 页面经同源代理嵌入 nginx-tunnel，无跨域、无端口暴露。
+maintainer                 = chenping
+maintainer_url             = https://github.com/chenpingonline/nginx-web-fnos
+distributor                = distributor
+source                     = thirdparty
+platform                   = @PLATFORM@
+ctl_stop                   = true
+checkport                  = false
+disable_authorization_path = false
+os_min_version             = 1.1.3100
+desktop_uidir              = ui
+desktop_applaunchname      = nginx-tunnel.main
+changelog                  = @FPK_CHANGELOG@
+micro_app                  = true

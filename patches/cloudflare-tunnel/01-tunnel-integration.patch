@@ -1,0 +1,383 @@
+diff --git a/server/cmd/cloudflare-tunnel/main.go b/server/cmd/cloudflare-tunnel/main.go
+index 23c7069..bcece8c 100644
+--- a/server/cmd/cloudflare-tunnel/main.go
++++ b/server/cmd/cloudflare-tunnel/main.go
+@@ -138,10 +138,28 @@ func run(cfg config.Config) error {
+ 		}
+ 	}()
+ 
+-	listener, err := net.Listen("tcp", cfg.Listen)
++	// A "unix:" prefix selects a Unix domain socket for in-package access;
++	// otherwise a TCP address is used (external HTTP API). The merged fnOS
++	// package uses the socket so the panel can reach it via a same-origin proxy.
++	listenNetwork, listenAddr := "tcp", cfg.Listen
++	if strings.HasPrefix(cfg.Listen, "unix:") {
++		listenNetwork = "unix"
++		listenAddr = strings.TrimPrefix(cfg.Listen, "unix:")
++		_ = os.Remove(listenAddr) // clear a stale socket from a previous run
++		if dir := filepath.Dir(listenAddr); dir != "." {
++			if err := os.MkdirAll(dir, 0o750); err != nil {
++				return fmt.Errorf("create socket dir: %w", err)
++			}
++		}
++	}
++	listener, err := net.Listen(listenNetwork, listenAddr)
+ 	if err != nil {
+ 		return fmt.Errorf("listen on %s: %w", cfg.Listen, err)
+ 	}
++	if listenNetwork == "unix" {
++		_ = os.Chmod(listenAddr, 0o660)
++		defer os.Remove(listenAddr)
++	}
+ 	httpServer := &http.Server{
+ 		Handler:           srv.Handler(),
+ 		ReadHeaderTimeout: 10 * time.Second,
+@@ -151,6 +169,19 @@ func run(cfg config.Config) error {
+ 	go func() { serveErr <- httpServer.Serve(listener) }()
+ 	log.Printf("listening on http://%s (demo=%t, cloudflared=%q)", cfg.Listen, cfg.Demo, version)
+ 
++	// Opt-in external HTTP API listener for Bearer-key clients. Stored in
++	// settings and applied on process start; the unix socket keeps serving the
++	// panel regardless of this switch.
++	if settings.ExternalAPIEnabled && settings.ExternalAPIPort > 0 {
++		extListener, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", settings.ExternalAPIPort))
++		if err != nil {
++			log.Printf("warning: external API listener disabled: %v", err)
++		} else {
++			go func() { serveErr <- httpServer.Serve(extListener) }()
++			log.Printf("external API listening on http://0.0.0.0:%d", settings.ExternalAPIPort)
++		}
++	}
++
+ 	go func() {
+ 		time.Sleep(bootDelay)
+ 		if err := bootConnect(context.Background(), st, sup, cloudAPI); err != nil {
+diff --git a/server/internal/httpapi/handlers_settings.go b/server/internal/httpapi/handlers_settings.go
+index 6eca6e9..4378617 100644
+--- a/server/internal/httpapi/handlers_settings.go
++++ b/server/internal/httpapi/handlers_settings.go
+@@ -21,6 +21,9 @@ type settingsView struct {
+ 	MaxReconnect     int    `json:"maxReconnect"`
+ 	LogRetentionDays int    `json:"logRetentionDays"`
+ 	MaxLogLines      int    `json:"maxLogLines"`
++	// External HTTP API listener (opt-in). Takes effect after restart.
++	ExternalAPIEnabled bool `json:"externalApiEnabled"`
++	ExternalAPIPort    int  `json:"externalApiPort"`
+ }
+ 
+ func newSettingsView(current store.Settings) settingsView {
+@@ -35,6 +38,8 @@ func newSettingsView(current store.Settings) settingsView {
+ 		MaxReconnect:     current.MaxReconnect,
+ 		LogRetentionDays: current.LogRetentionDays,
+ 		MaxLogLines:      current.MaxLogLines,
++		ExternalAPIEnabled: current.ExternalAPIEnabled,
++		ExternalAPIPort:    current.ExternalAPIPort,
+ 	}
+ }
+ 
+@@ -50,6 +55,8 @@ type settingsPatch struct {
+ 	MaxReconnect     *int    `json:"maxReconnect"`
+ 	LogRetentionDays *int    `json:"logRetentionDays"`
+ 	MaxLogLines      *int    `json:"maxLogLines"`
++	ExternalAPIEnabled *bool `json:"externalApiEnabled"`
++	ExternalAPIPort    *int  `json:"externalApiPort"`
+ }
+ 
+ func (s *Server) handleSettingsGet(w http.ResponseWriter, _ *http.Request) {
+@@ -92,6 +99,12 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
+ 	if patch.MaxLogLines != nil {
+ 		next.MaxLogLines = *patch.MaxLogLines
+ 	}
++	if patch.ExternalAPIEnabled != nil {
++		next.ExternalAPIEnabled = *patch.ExternalAPIEnabled
++	}
++	if patch.ExternalAPIPort != nil {
++		next.ExternalAPIPort = *patch.ExternalAPIPort
++	}
+ 	if err := validateSettings(next); err != nil {
+ 		writeAPIError(w, err)
+ 		return
+@@ -172,6 +185,13 @@ func validateSettings(next store.Settings) error {
+ 	if next.MaxLogLines < 200 || next.MaxLogLines > 10000 {
+ 		return model.NewError(http.StatusBadRequest, "validation_failed", "maxLogLines must be between 200 and 10000")
+ 	}
++	if next.ExternalAPIEnabled {
++		if next.ExternalAPIPort < 1024 || next.ExternalAPIPort > 65535 {
++			return model.NewError(http.StatusBadRequest, "validation_failed", "externalApiPort must be between 1024 and 65535 when externalApiEnabled is on")
++		}
++	} else if next.ExternalAPIPort != 0 && (next.ExternalAPIPort < 1024 || next.ExternalAPIPort > 65535) {
++		return model.NewError(http.StatusBadRequest, "validation_failed", "externalApiPort must be between 1024 and 65535")
++	}
+ 	return nil
+ }
+ 
+diff --git a/server/internal/store/store.go b/server/internal/store/store.go
+index f43b77f..9097040 100644
+--- a/server/internal/store/store.go
++++ b/server/internal/store/store.go
+@@ -48,6 +48,12 @@ type Settings struct {
+ 	MaxReconnect     int    `json:"maxReconnect"`
+ 	LogRetentionDays int    `json:"logRetentionDays"`
+ 	MaxLogLines      int    `json:"maxLogLines"`
++	// ExternalAPIEnabled controls the opt-in TCP listener for external HTTP
++	// API clients (Bearer key auth). The embedded unix socket is unaffected.
++	ExternalAPIEnabled bool `json:"externalApiEnabled"`
++	// ExternalAPIPort is the TCP port of that listener (1024-65535 when
++	// enabled). Changes take effect on next process start.
++	ExternalAPIPort int `json:"externalApiPort"`
+ }
+ 
+ // DefaultSettings returns the values used for a fresh install.
+@@ -322,6 +328,12 @@ func normaliseSettings(s Settings) Settings {
+ 	if s.MaxLogLines == 0 {
+ 		s.MaxLogLines = DefaultMaxLogLines
+ 	}
++	if s.ExternalAPIPort < 0 {
++		s.ExternalAPIPort = 0
++	}
++	if s.ExternalAPIPort > 65535 {
++		s.ExternalAPIPort = 65535
++	}
+ 	return s
+ }
+ 
+diff --git a/web/index.html b/web/index.html
+index cf20056..bdfccde 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -5,7 +5,7 @@
+   <meta name="viewport" content="width=device-width, initial-scale=1" />
+   <meta name="color-scheme" content="light dark" />
+   <title>Cloudflare Tunnel</title>
+-  <link rel="icon" type="image/png" href="/app-icon.png" />
++  <link rel="icon" type="image/png" href="./app-icon.png" />
+   <script>
+     (function () {
+       try {
+diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
+index 2174ea9..7f06ba1 100644
+--- a/web/src/lib/api.ts
++++ b/web/src/lib/api.ts
+@@ -25,7 +25,9 @@ import type {
+   VerifyResult,
+ } from '../types'
+ 
+-const API_BASE = '/api/v1'
++// Follow Vite's base so the SPA works both at "/" (standalone FPK) and at a
++// sub-path such as "/app/nginx-tunnel/tunnel/" when embedded in the merged app.
++const API_BASE = import.meta.env.BASE_URL.replace(/\/$/, '') + '/api/v1'
+ 
+ export class ApiError extends Error {
+   readonly status: number
+diff --git a/web/src/types.ts b/web/src/types.ts
+index b6b765e..ce1c204 100644
+--- a/web/src/types.ts
++++ b/web/src/types.ts
+@@ -48,6 +48,8 @@ export interface Settings {
+   maxReconnect: number
+   logRetentionDays: number
+   maxLogLines: number
++  externalApiEnabled: boolean
++  externalApiPort: number
+ }
+ 
+ export interface SettingsUpdate {
+@@ -59,6 +61,8 @@ export interface SettingsUpdate {
+   maxReconnect: number
+   logRetentionDays: number
+   maxLogLines: number
++  externalApiEnabled?: boolean
++  externalApiPort?: number
+   /** Only present when the user typed a new token. */
+   apiToken?: string
+ }
+diff --git a/web/src/views/SettingsView.vue b/web/src/views/SettingsView.vue
+index 45bc77c..556b2eb 100644
+--- a/web/src/views/SettingsView.vue
++++ b/web/src/views/SettingsView.vue
+@@ -28,6 +28,8 @@ const form = reactive({
+   maxReconnect: 10,
+   logRetentionDays: 30,
+   maxLogLines: 2000,
++  externalApiEnabled: false,
++  externalApiPort: 18960,
+ })
+ 
+ const baseline = ref<Settings | null>(null)
+@@ -96,6 +98,13 @@ const reconnectError = computed(() => {
+   return ''
+ })
+ 
++const externalApiPortError = computed(() => {
++  const value = Number(form.externalApiPort)
++  if (!Number.isFinite(value) || !Number.isInteger(value)) return '端口必须是整数'
++  if (value < 1024 || value > 65535) return '端口必须在 1024–65535 之间'
++  return ''
++})
++
+ const dirty = computed(() => {
+   const base = baseline.value
+   if (!base) return false
+@@ -108,7 +117,9 @@ const dirty = computed(() => {
+     form.autoReconnect !== base.autoReconnect ||
+     Number(form.maxReconnect) !== base.maxReconnect ||
+     Number(form.logRetentionDays) !== base.logRetentionDays ||
+-    Number(form.maxLogLines) !== base.maxLogLines
++    Number(form.maxLogLines) !== base.maxLogLines ||
++    form.externalApiEnabled !== base.externalApiEnabled ||
++    Number(form.externalApiPort) !== base.externalApiPort
+   )
+ })
+ 
+@@ -139,6 +150,8 @@ function hydrate(settings: Settings) {
+   form.maxReconnect = settings.maxReconnect
+   form.logRetentionDays = settings.logRetentionDays
+   form.maxLogLines = settings.maxLogLines
++  form.externalApiEnabled = settings.externalApiEnabled
++  form.externalApiPort = settings.externalApiPort
+   baseline.value = { ...settings }
+   accountTouched.value = false
+   tokenVisible.value = false
+@@ -165,6 +178,8 @@ function buildPayload(): SettingsUpdate {
+     maxReconnect: Number(form.maxReconnect),
+     logRetentionDays: Number(form.logRetentionDays),
+     maxLogLines: Number(form.maxLogLines),
++    externalApiEnabled: form.externalApiEnabled,
++    externalApiPort: Number(form.externalApiPort),
+   }
+   if (form.apiToken) payload.apiToken = form.apiToken
+   return payload
+@@ -173,8 +188,8 @@ function buildPayload(): SettingsUpdate {
+ async function save() {
+   if (!dirty.value || saving.value) return
+   accountTouched.value = true
+-  if (accountError.value || reconnectError.value) {
+-    const message = accountError.value || reconnectError.value
++  if (accountError.value || reconnectError.value || externalApiPortError.value) {
++    const message = accountError.value || reconnectError.value || externalApiPortError.value
+     saveError.value = message
+     toast(message, 'error')
+     return
+@@ -499,6 +514,45 @@ onBeforeUnmount(() => {
+     </section>
+ 
+     <section class="card settings-card reveal" style="--i: 4">
++      <div class="card-head">
++        <div>
++          <h3>对外 HTTP API</h3>
++          <p>给外部脚本或 MCP 客户端用的 Bearer Key 接口；面板本身不依赖它。</p>
++        </div>
++      </div>
++      <div class="setting-row">
++        <div class="setting-copy">
++          <strong>启用对外 API</strong>
++          <small>关闭时不监听任何 TCP 端口，物理隔离最安全；修改保存后重启应用生效。</small>
++        </div>
++        <div class="setting-control">
++          <SwitchControl v-model="form.externalApiEnabled" label="启用对外 API" />
++        </div>
++      </div>
++      <div class="setting-row">
++        <div class="setting-copy">
++          <strong>API 端口</strong>
++          <small>对外监听的 TCP 端口（1024–65535），不能与管理端口冲突。</small>
++        </div>
++        <div class="setting-control">
++          <div class="field inline-field number-field" :class="{ 'has-error': externalApiPortError }">
++            <input
++              v-model.number="form.externalApiPort"
++              class="input mono"
++              type="number"
++              min="1024"
++              max="65535"
++              step="1"
++              aria-label="对外 API 端口"
++              :disabled="!form.externalApiEnabled"
++            />
++            <span class="error">{{ externalApiPortError || '端口范围 1024–65535' }}</span>
++          </div>
++        </div>
++      </div>
++    </section>
++
++    <section class="card settings-card reveal" style="--i: 5">
+       <div class="card-head">
+         <div>
+           <h3>外观</h3>
+@@ -534,7 +588,7 @@ onBeforeUnmount(() => {
+       </div>
+     </section>
+ 
+-    <section class="card settings-card reveal" style="--i: 5">
++    <section class="card settings-card reveal" style="--i: 6">
+       <div class="card-head">
+         <div>
+           <h3>日志</h3>
+@@ -571,7 +625,7 @@ onBeforeUnmount(() => {
+       </div>
+     </section>
+ 
+-    <section class="card settings-card reveal" style="--i: 6">
++    <section class="card settings-card reveal" style="--i: 7">
+       <div class="card-head">
+         <div>
+           <h3>存储位置</h3>
+@@ -607,7 +661,7 @@ onBeforeUnmount(() => {
+       </div>
+     </section>
+ 
+-    <section class="card settings-card danger-zone reveal" style="--i: 7">
++    <section class="card settings-card danger-zone reveal" style="--i: 8">
+       <div class="card-head">
+         <div>
+           <h3>危险区</h3>
+diff --git a/web/vite.config.ts b/web/vite.config.ts
+index 9a5b739..ab4ce2c 100644
+--- a/web/vite.config.ts
++++ b/web/vite.config.ts
+@@ -1,8 +1,11 @@
+ import { fileURLToPath, URL } from 'node:url'
+-import { defineConfig } from 'vite'
++import { defineConfig, loadEnv } from 'vite'
+ import vue from '@vitejs/plugin-vue'
+ 
+-export default defineConfig({
++export default defineConfig(({ mode }) => {
++  const env = loadEnv(mode, process.cwd(), 'VITE_')
++  return {
++  base: env.VITE_BASE_PATH || '/',
+   plugins: [vue()],
+   resolve: {
+     alias: {
+@@ -22,4 +25,5 @@ export default defineConfig({
+     outDir: 'dist',
+     sourcemap: false,
+   },
++  }
+ })
+diff --git a/CONTRACT.md b/CONTRACT.md
+index 3e83f4e..7165a93 100644
+--- a/CONTRACT.md
++++ b/CONTRACT.md
+@@ -168,13 +168,20 @@ Status codes: 200, 201, 202, 204, 400, 401, 404, 409, 412, 502, 504.
+ ```json
+ {"accountId":"a1b2...","apiTokenSet":true,"apiTokenPreview":"••••1d8a",
+  "protocol":"quic","edgeIpVersion":"auto","autoConnect":true,
+- "autoReconnect":true,"maxReconnect":10,"logRetentionDays":30,"maxLogLines":2000}
++ "autoReconnect":true,"maxReconnect":10,"logRetentionDays":30,"maxLogLines":2000,
++ "externalApiEnabled":false,"externalApiPort":18960}
+ ```
+ `PUT /settings` accepts the same fields plus optional `apiToken` (empty/absent keeps
+ the current token). Validation: accountId 32 hex chars (or empty when unconfigured),
+ protocol in `auto|quic|http2`, edgeIpVersion in `auto|4|6`, maxReconnect 0–50,
+ logRetentionDays 1–365, maxLogLines 200–10000. Returns the new settings DTO.
+ 
++`externalApiEnabled` / `externalApiPort` (fnOS merged package) control the opt-in
++external TCP listener for Bearer-key HTTP API clients. When disabled (the default)
++no TCP port is listened on; the panel is reached through the in-package unix
++socket via a same-origin proxy instead. Port must be 1024–65535 when enabled.
++Changes take effect on the next process start.
++
+ `POST /settings/verify` body `{accountId?,apiToken?}` (absent fields use saved
+ values) →
+ ```json

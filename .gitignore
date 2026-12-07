@@ -1,0 +1,59 @@
+.cache/
+.build/
+*.fpk
+*.sha256
+__pycache__/
+*.pyc
+
+HELP.md
+target/
+!.mvn/wrapper/maven-wrapper.jar
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+### IntelliJ IDEA ###
+.idea/
+*.iws
+*.iml
+*.ipr
+
+### VS Code ###
+.vscode/
+
+### Mac ###
+.DS_Store
+
+### Logs ###
+logs/
+*.log
+
+### Maven ###
+.mvn/
+mvnw
+mvnw.cmd
+
+### Frontend (Node) ###
+node_modules/
+dist/
+.vite/
+*.local
+
+miniprogram/projectmaps/
+
+### Agent local state ###
+.claude/
+.codex/
+.aistudio/
+.superpowers/
+.omc
+#./backend/
+#./frontend/
+
+.trae/
+.workbuddy/
+
+/backend/.m2/
+demo/
+
+
+output/

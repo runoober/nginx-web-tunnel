@@ -1,0 +1,189 @@
+#!/bin/bash
+# Merged lifecycle: nginx-tunnel (server + nginx) + cloudflare-tunnel (server + cloudflared).
+# One app identity (nginx-tunnel), one entry point, strictly ordered start/stop.
+set -u
+
+source "$(dirname "${BASH_SOURCE[0]}")/privilege.sh"
+enter_package_user "$@"
+
+APPDEST="${TRIM_APPDEST}"
+VAR_DIR="${TRIM_PKGVAR}"
+RUN_DIR="${VAR_DIR}/run"
+LOG_DIR="${VAR_DIR}/logs"
+ETC_DIR="${TRIM_PKGETC}"
+
+WEB_BIN="${APPDEST}/bin/nginx-web-server"
+WEB_SOCKET="${APPDEST}/app.sock"
+WEB_PID="${RUN_DIR}/nginx-web-server.pid"
+WEB_LOG="${LOG_DIR}/nginx-web-server.log"
+
+TUNNEL_BIN="${APPDEST}/bin/cloudflare-tunnel-server"
+CLOUDFLARED_BIN="${APPDEST}/bin/cloudflared"
+TUNNEL_PID="${RUN_DIR}/cloudflare-tunnel-server.pid"
+TUNNEL_LOG="${LOG_DIR}/cloudflare-tunnel.log"
+TUNNEL_SOCKET="${RUN_DIR}/cloudflare-tunnel.sock"
+
+# Persisted tunnel data lives under the nginx-tunnel reserved dirs so that the
+# existing uninstall_init/install_callback backup+restore covers it as well.
+TUNNEL_CONFIG_DIR="${ETC_DIR}/cloudflare-tunnel/config"
+TUNNEL_DATA_DIR="${ETC_DIR}/cloudflare-tunnel/data"
+TUNNEL_METRICS_PORT="${CT_METRICS_PORT:-20241}"
+
+mkdir -p "$RUN_DIR" "$LOG_DIR" "$TUNNEL_CONFIG_DIR" "$TUNNEL_DATA_DIR"
+
+set_error() {
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    echo "$1" > "$TRIM_TEMP_LOGFILE"
+  fi
+  echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "${LOG_DIR}/lifecycle.log"
+}
+
+pid_running() {
+  local pid_file="$1" bin="$2" pid actual expected
+  [ -s "$pid_file" ] || return 1
+  pid="$(head -n 1 "$pid_file" 2>/dev/null | tr -d '[:space:]')"
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  actual="$(readlink -f "/proc/${pid}/exe" 2>/dev/null || true)"
+  expected="$(readlink -f "$bin" 2>/dev/null || true)"
+  [ -n "$actual" ] && [ "$actual" = "$expected" ]
+}
+
+web_ready() {
+  pid_running "$WEB_PID" "$WEB_BIN" && [ -S "$WEB_SOCKET" ] && "$WEB_BIN" healthcheck >/dev/null 2>&1
+}
+
+tunnel_ready() {
+  pid_running "$TUNNEL_PID" "$TUNNEL_BIN" && [ -S "$TUNNEL_SOCKET" ]
+}
+
+start_web() {
+  if web_ready; then return 0; fi
+  rm -f "$WEB_PID" "$WEB_SOCKET"
+  [ -x "$WEB_BIN" ] || { set_error "nginx-tunnel 管理程序不存在或无法执行：$WEB_BIN"; return 1; }
+  FNPROXY_SOCKET="$WEB_SOCKET" \
+  NGINX_WEB_TUNNEL_SOCKET="$TUNNEL_SOCKET" \
+  nohup "$WEB_BIN" serve >> "$WEB_LOG" 2>&1 &
+  local pid=$! count=0
+  echo "$pid" > "$WEB_PID"
+  while [ "$count" -lt 60 ]; do
+    if [ -S "$WEB_SOCKET" ] && kill -0 "$pid" 2>/dev/null && "$WEB_BIN" healthcheck >/dev/null 2>&1; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1; count=$((count + 1))
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  rm -f "$WEB_PID" "$WEB_SOCKET"
+  set_error "nginx-tunnel 管理服务启动失败，请查看 $WEB_LOG"
+  return 1
+}
+
+start_tunnel() {
+  if tunnel_ready; then return 0; fi
+  rm -f "$TUNNEL_PID" "$TUNNEL_SOCKET"
+  [ -x "$TUNNEL_BIN" ] || { set_error "tunnel 服务程序不存在或无法执行：$TUNNEL_BIN"; return 1; }
+  # Internal channel is always a unix socket. External TCP listener is opt-in
+  # via settings and applied on next start (see build notes).
+  CT_LISTEN="unix:${TUNNEL_SOCKET}" \
+  CT_CONFIG_DIR="$TUNNEL_CONFIG_DIR" \
+  CT_DATA_DIR="$TUNNEL_DATA_DIR" \
+  CT_LOG_DIR="$LOG_DIR" \
+  CT_CLOUDFLARED="$CLOUDFLARED_BIN" \
+  CT_METRICS_PORT="$TUNNEL_METRICS_PORT" \
+  nohup "$TUNNEL_BIN" >> "$TUNNEL_LOG" 2>&1 &
+  local pid=$! count=0
+  echo "$pid" > "$TUNNEL_PID"
+  while [ "$count" -lt 30 ]; do
+    if [ -S "$TUNNEL_SOCKET" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 1; count=$((count + 1))
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  rm -f "$TUNNEL_PID" "$TUNNEL_SOCKET"
+  set_error "tunnel 服务启动失败，请查看 $TUNNEL_LOG"
+  return 1
+}
+
+start_nginx() {
+  if ! "$WEB_BIN" nginx-start >> "$WEB_LOG" 2>&1; then
+    set_error "独立 Nginx 启动失败；管理页面仍可使用"
+  fi
+  return 0
+}
+
+stop_nginx() {
+  "$WEB_BIN" nginx-stop >> "$WEB_LOG" 2>&1 || true
+}
+
+stop_pid() {
+  local pid_file="$1" bin="$2" pid count
+  if ! pid_running "$pid_file" "$bin"; then
+    rm -f "$pid_file"; return 0
+  fi
+  pid="$(head -n 1 "$pid_file" | tr -d '[:space:]')"
+  kill -TERM "$pid" 2>/dev/null || true
+  count=0
+  while kill -0 "$pid" 2>/dev/null && [ "$count" -lt 10 ]; do
+    sleep 1; count=$((count + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
+  rm -f "$pid_file"
+}
+
+cloudflared_pids() {
+  local d pid
+  for d in /proc/[0-9]*; do
+    pid="${d#/proc/}"
+    [ "$pid" = "$$" ] && continue
+    if tr '\0' ' ' < "${d}/cmdline" 2>/dev/null | grep -qF -- "${CLOUDFLARED_BIN}"; then
+      printf '%s\n' "$pid"
+    fi
+  done
+}
+
+stop_tunnel() {
+  local cp
+  # server SIGTERM lets it reap its own cloudflared first.
+  stop_pid "$TUNNEL_PID" "$TUNNEL_BIN"
+  rm -f "$TUNNEL_SOCKET"
+  for cp in $(cloudflared_pids); do kill -TERM "$cp" 2>/dev/null || true; done
+  sleep 1
+  for cp in $(cloudflared_pids); do kill -KILL "$cp" 2>/dev/null || true; done
+}
+
+case "${1:-}" in
+  start)
+    start_web || exit 1
+    start_tunnel || exit 1
+    start_nginx
+    exit 0
+    ;;
+  stop)
+    stop_nginx
+    stop_tunnel
+    stop_pid "$WEB_PID" "$WEB_BIN"
+    rm -f "$WEB_SOCKET"
+    exit 0
+    ;;
+  restart)
+    stop_nginx
+    stop_tunnel
+    stop_pid "$WEB_PID" "$WEB_BIN"
+    rm -f "$WEB_SOCKET"
+    start_web || exit 1
+    start_tunnel || exit 1
+    start_nginx
+    exit 0
+    ;;
+  status)
+    if web_ready && tunnel_ready; then exit 0; fi
+    exit 3
+    ;;
+  *)
+    set_error "未知操作：${1:-empty}（应为 start|stop|status|restart）"
+    exit 1
+    ;;
+esac

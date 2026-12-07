@@ -1,0 +1,52 @@
+name: Sync upstream commits
+
+on:
+  schedule:
+    # Every 6 hours. GitHub schedule is best-effort and may be delayed.
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check upstream HEADs against sources.lock
+        id: check
+        run: |
+          set -euo pipefail
+          CHANGED=0
+          for name in core tunnel; do
+            repo=$(python3 -c "import json;print(json.load(open('sources.lock'))['sources']['$name']['repository'])")
+            branch=$(python3 -c "import json;print(json.load(open('sources.lock'))['sources']['$name']['branch'])")
+            old=$(python3 -c "import json;print(json.load(open('sources.lock'))['sources']['$name']['commit'])")
+            new=$(git ls-remote "$repo" "refs/heads/$branch" | awk '{print $1}')
+            echo "$name: lock=$old upstream=$new"
+            if [ -n "$new" ] && [ "$new" != "$old" ]; then
+              python3 - "$name" "$new" <<'PY'
+          import json,sys
+          name,new=sys.argv[1:3]
+          p='sources.lock'
+          d=json.load(open(p))
+          d['sources'][name]['commit']=new
+          open(p,'w').write(json.dumps(d,indent=2)+'\n')
+          PY
+              CHANGED=1
+            fi
+          done
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+
+      - name: Commit lock update
+        if: steps.check.outputs.changed == '1'
+        run: |
+          set -euo pipefail
+          git config user.name "workbuddy-bot"
+          git config user.email "workbuddy-bot@users.noreply.github.com"
+          git add sources.lock
+          git commit -m "chore: sync upstream commits" || exit 0
+          git push

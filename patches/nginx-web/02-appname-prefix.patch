@@ -1,0 +1,309 @@
+diff --git a/internal/adminauth/auth.go b/internal/adminauth/auth.go
+index f43c809..5a2dcc4 100644
+--- a/internal/adminauth/auth.go
++++ b/internal/adminauth/auth.go
+@@ -140,8 +140,8 @@ func (m *Manager) Handler(next http.Handler) http.Handler {
+ 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+ 		w.Header().Set("Referrer-Policy", "same-origin")
+ 		path := r.URL.Path
+-		if strings.HasPrefix(path, "/app/nginx-web/") {
+-			path = strings.TrimPrefix(path, "/app/nginx-web")
++		if strings.HasPrefix(path, "/app/nginx-tunnel/") {
++			path = strings.TrimPrefix(path, "/app/nginx-tunnel")
+ 		}
+ 		// These callbacks are for the private Unix socket only.
+ 		if strings.HasPrefix(path, "/internal/") {
+diff --git a/internal/adminauth/auth_test.go b/internal/adminauth/auth_test.go
+index eb6eb82..d5d9c5a 100644
+--- a/internal/adminauth/auth_test.go
++++ b/internal/adminauth/auth_test.go
+@@ -86,7 +86,7 @@ func TestSessionCSRFLogoutAndExpiry(t *testing.T) {
+ 		{"origin null", "POST", "/api/apply", csrf, "null", cookie, 403},
+ 		{"valid mutation", "POST", "/api/apply", csrf, "http://example.test", cookie, 204},
+ 		{"private callback", "GET", "/internal/basic-auth/id", "", "", cookie, 404},
+-		{"prefixed callback", "GET", "/app/nginx-web/internal/basic-auth/id", "", "", cookie, 404},
++		{"prefixed callback", "GET", "/app/nginx-tunnel/internal/basic-auth/id", "", "", cookie, 404},
+ 	} {
+ 		t.Run(test.name, func(t *testing.T) {
+ 			w := authRequest(m, test.method, test.path, "{}", test.cookie, test.csrf, test.origin)
+diff --git a/internal/domain/gateway.go b/internal/domain/gateway.go
+index 447c7c8..363207e 100644
+--- a/internal/domain/gateway.go
++++ b/internal/domain/gateway.go
+@@ -9,7 +9,7 @@ import (
+ )
+ 
+ // GatewayRoute is an explicit administrator-controlled HTTP destination.
+-// Paths are one segment under /app/nginx-web/proxy/, never arbitrary URLs.
++// Paths are one segment under /app/nginx-tunnel/proxy/, never arbitrary URLs.
+ type GatewayRoute struct {
+ 	ID                    string `json:"id"`
+ 	Name                  string `json:"name"`
+diff --git a/internal/gatewayclient/advice_test.go b/internal/gatewayclient/advice_test.go
+index 7f0ec98..2f80c37 100644
+--- a/internal/gatewayclient/advice_test.go
++++ b/internal/gatewayclient/advice_test.go
+@@ -16,8 +16,8 @@ import (
+ func adviceJSON(a *PageAdvice) string { b, _ := json.Marshal(a); return string(b) }
+ 
+ func TestPageAdviceForDeclaredHistoryRoutes(t *testing.T) {
+-	const prefix = "/app/nginx-web/proxy/demo"
+-	const entry = "<script type=module src='/app/nginx-web/proxy/demo/main.js'></script>"
++	const prefix = "/app/nginx-tunnel/proxy/demo"
++	const entry = "<script type=module src='/app/nginx-tunnel/proxy/demo/main.js'></script>"
+ 	for _, tc := range []struct {
+ 		name     string
+ 		status   int
+@@ -69,7 +69,7 @@ func TestProbePartialEvidence(t *testing.T) {
+ 		{"static relative links", "text/html", "<img src='img/logo.png'>", &PageAdvice{new(false), new(false), new(false)}},
+ 		{"hash router", "text/html", `<script>const r={history:createWebHashHistory()}</script><img src="/logo.png">`, &PageAdvice{new(true), new(false), new(false)}},
+ 		{"unknown router", "text/html", `<script>loadApp()</script><img src="/logo.png">`, &PageAdvice{AutoFixLinks: new(true)}},
+-		{"native base", "text/html", `<base href="/app/nginx-web/proxy/demo/"><script>loadApp()</script>`, &PageAdvice{AutoFixLinks: new(false), UseGatewayBase: new(false)}},
++		{"native base", "text/html", `<base href="/app/nginx-tunnel/proxy/demo/"><script>loadApp()</script>`, &PageAdvice{AutoFixLinks: new(false), UseGatewayBase: new(false)}},
+ 		{"JSON response", "application/json", "{}", nil},
+ 		{"empty HTML", "text/html", "", nil},
+ 		{"oversized HTML", "text/html", "<html>" + strings.Repeat("x", pageLimit), nil},
+@@ -94,14 +94,14 @@ func TestProbePartialEvidence(t *testing.T) {
+ func TestEntryScriptStaysWithinTarget(t *testing.T) {
+ 	home, _ := url.Parse("http://example.test/service/")
+ 	for _, src := range []string{"https://example.test/service/app.js", "//other.test/service/app.js", "../admin.js", "%2e%2e/admin.js", "sub%5cadmin.js", "http://name@example.test/service/app.js", "app.png"} {
+-		if u := entryScript(home, home, "/app/nginx-web/proxy/demo/", "", src); u != nil {
++		if u := entryScript(home, home, "/app/nginx-tunnel/proxy/demo/", "", src); u != nil {
+ 			t.Errorf("%s resolved to %s", src, u)
+ 		}
+ 	}
+ }
+ 
+ func TestProbeFollowsLoginRedirectWithinService(t *testing.T) {
+-	const prefix = "/app/nginx-web/proxy/panel"
++	const prefix = "/app/nginx-tunnel/proxy/panel"
+ 	var requests []string
+ 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		requests = append(requests, r.URL.RequestURI())
+diff --git a/internal/gatewayclient/client.go b/internal/gatewayclient/client.go
+index 6ef1a48..4a63f50 100644
+--- a/internal/gatewayclient/client.go
++++ b/internal/gatewayclient/client.go
+@@ -170,7 +170,7 @@ func Probe(ctx context.Context, route domain.GatewayRoute) ProbeResult {
+ 	target.Path = strings.TrimRight(target.Path, "/") + "/"
+ 	var prefix string
+ 	if route.Path != "" {
+-		prefix = "/app/nginx-web/proxy/" + route.Path + "/"
++		prefix = "/app/nginx-tunnel/proxy/" + route.Path + "/"
+ 	}
+ 	response, err := probeGET(ctx, client, target, prefix, "text/html")
+ 	if err != nil {
+diff --git a/internal/httpapi/gateway_compat_test.go b/internal/httpapi/gateway_compat_test.go
+index 52ee748..a51ff6a 100644
+--- a/internal/httpapi/gateway_compat_test.go
++++ b/internal/httpapi/gateway_compat_test.go
+@@ -18,7 +18,7 @@ import (
+ )
+ 
+ func TestGatewayCompatibilityHTMLAndScriptRewrite(t *testing.T) {
+-	prefix := "/app/nginx-web/proxy/router"
++	prefix := "/app/nginx-tunnel/proxy/router"
+ 	html, err := rewriteGatewayHTML(`<html><head><script type="module" src="/static/js/index.js"></script><link href="//cdn.example/style.css" rel="stylesheet"></head><body><a href="/login">Login</a></body></html>`, prefix, domain.GatewayRoute{Target: "http://router.test", Compatibility: "subpath"})
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -106,7 +106,7 @@ func TestGatewayCompatibilityGzipOnlyStaticFiles(t *testing.T) {
+ }
+ 
+ func TestGatewayCompatibilityResourcesAcrossDeviceLayouts(t *testing.T) {
+-	prefix, target := "/app/nginx-web/proxy/camera", "https://192.168.1.50:8443/admin"
++	prefix, target := "/app/nginx-tunnel/proxy/camera", "https://192.168.1.50:8443/admin"
+ 	for _, tc := range []struct{ in, want string }{
+ 		{"/web/ui.js", prefix + "/web/ui.js"},
+ 		{"/cgi-bin/status?x=1#video", prefix + "/cgi-bin/status?x=1#video"},
+@@ -136,7 +136,7 @@ func TestGatewayCompatibilityResourcesAcrossDeviceLayouts(t *testing.T) {
+ }
+ 
+ func TestGatewayCompatibilityDoesNotRewriteBusinessStrings(t *testing.T) {
+-	prefix := "/app/nginx-web/proxy/router"
++	prefix := "/app/nginx-tunnel/proxy/router"
+ 	source := `const message='location.href="/static/help"';/* location.href="/comments" */
+ // location.href="/comments"
+ const routes=[{path:"/login"}],external="https://cdn.example/static/a.js",payload={url:"/Action/call"};
+@@ -166,7 +166,7 @@ func TestGatewayCompatibilityLegacyDeviceCharset(t *testing.T) {
+ }
+ 
+ func TestGatewayOptionalPageBase(t *testing.T) {
+-	const prefix = "/app/nginx-web/proxy/one"
++	const prefix = "/app/nginx-tunnel/proxy/one"
+ 	for _, tc := range []struct{ name, input, href string }{
+ 		{"missing", "", prefix + "/"},
+ 		{"target only", `<base target="_blank">`, prefix + "/"},
+diff --git a/internal/httpapi/gateway_probe_test.go b/internal/httpapi/gateway_probe_test.go
+index 9b28b7f..33676cf 100644
+--- a/internal/httpapi/gateway_probe_test.go
++++ b/internal/httpapi/gateway_probe_test.go
+@@ -41,7 +41,7 @@ func TestGatewayProbeAuthorizationAndNoMutation(t *testing.T) {
+ }
+ 
+ func TestGatewayProbeUsesSubmittedPathWithoutSaving(t *testing.T) {
+-	const prefix = "/app/nginx-web/proxy/my-panel"
++	const prefix = "/app/nginx-tunnel/proxy/my-panel"
+ 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		if got := r.Header.Get("X-Forwarded-Prefix"); got != prefix {
+ 			t.Errorf("prefix = %q", got)
+diff --git a/internal/httpapi/http.go b/internal/httpapi/http.go
+index d83ca0b..85aad60 100644
+--- a/internal/httpapi/http.go
++++ b/internal/httpapi/http.go
+@@ -23,7 +23,7 @@ import (
+ 	appservice "github.com/chenpingonline/nginx-web/internal/service"
+ )
+ 
+-const gatewayPrefix = "/app/nginx-web"
++const gatewayPrefix = "/app/nginx-tunnel"
+ 
+ type API struct {
+ 	service    *appservice.AppService
+diff --git a/internal/httpapi/http_test.go b/internal/httpapi/http_test.go
+index d2bc5f5..176e6d0 100644
+--- a/internal/httpapi/http_test.go
++++ b/internal/httpapi/http_test.go
+@@ -40,7 +40,7 @@ func TestAPIRequiresAdministratorHeaders(t *testing.T) {
+ func TestStandaloneNeverTrustsGatewayHeaderOrDevBypass(t *testing.T) {
+ 	t.Setenv("FNPROXY_DEV_ALLOW", "1")
+ 	api := NewStandalone(nil, webassets.Assets)
+-	for _, target := range []string{"/api/overview", "/app/nginx-web/api/overview"} {
++	for _, target := range []string{"/api/overview", "/app/nginx-tunnel/api/overview"} {
+ 		r := httptest.NewRequest(http.MethodGet, target, nil)
+ 		r.Header.Set("X-Trim-Isadmin", "true")
+ 		w := httptest.NewRecorder()
+diff --git a/internal/service/gateway_mode.go b/internal/service/gateway_mode.go
+index 9448aa0..56a5e75 100644
+--- a/internal/service/gateway_mode.go
++++ b/internal/service/gateway_mode.go
+@@ -35,7 +35,7 @@ func recommendGatewayModes(parent context.Context, entries []platform.AppEntry)
+ 	for range min(6, len(candidates)) {
+ 		workers.Go(func() {
+ 			for e := range jobs {
+-				if nativeGatewayPage(ctx, e.Target, "/app/nginx-web/proxy/"+e.Path+"/") {
++				if nativeGatewayPage(ctx, e.Target, "/app/nginx-tunnel/proxy/"+e.Path+"/") {
+ 					e.RecommendedMode = "native"
+ 				}
+ 			}
+diff --git a/internal/service/gateway_mode_test.go b/internal/service/gateway_mode_test.go
+index dd2cfb0..f39fad4 100644
+--- a/internal/service/gateway_mode_test.go
++++ b/internal/service/gateway_mode_test.go
+@@ -11,7 +11,7 @@ import (
+ )
+ 
+ func TestDiscoveredGatewayMode(t *testing.T) {
+-	var prefix = "/app/nginx-web/proxy/demo/"
++	var prefix = "/app/nginx-tunnel/proxy/demo/"
+ 	for _, tc := range []struct{ name, body, mode string }{
+ 		{"relative assets", "<script src='./ui.js'></script>", "native"},
+ 		{"explicit prefix", "<base href='" + prefix + "'><img src='logo.png'>", "native"},
+diff --git a/web/src/api.ts b/web/src/api.ts
+index 474e499..0fa38b0 100644
+--- a/web/src/api.ts
++++ b/web/src/api.ts
+@@ -1,4 +1,4 @@
+-const gateway = location.pathname.startsWith("/app/nginx-web") ? "/app/nginx-web" : "";
++const gateway = location.pathname.startsWith("/app/nginx-tunnel") ? "/app/nginx-tunnel" : "";
+ const apiRoot = `${gateway}/api`;
+ let csrfToken = "";
+ export function setCSRFToken(value: string) { csrfToken = value; }
+diff --git a/web/src/components/GatewayRoutesPage.vue b/web/src/components/GatewayRoutesPage.vue
+index 7bd586f..42b2554 100644
+--- a/web/src/components/GatewayRoutesPage.vue
++++ b/web/src/components/GatewayRoutesPage.vue
+@@ -56,7 +56,7 @@ function useDiscovered(item: DiscoveredApp) {
+ function close() { if (!saving.value) { cancelProbe(); open.value = false; error.value = ""; } }
+ const blank = (): GatewayRoute => ({ id: "", name: "", path: "", target: "http://127.0.0.1:8080", enabled: true, use_gateway_base: false, page_fallback: false, trust_first_certificate: false, tls_fingerprint: "", tls_trust_target: "", compatibility: "subpath" });
+ const form = reactive(blank());
+-const exampleGatewayPath = computed(() => `/app/nginx-web/proxy/${form.path || "sun-panel"}/`);
++const exampleGatewayPath = computed(() => `/app/nginx-tunnel/proxy/${form.path || "sun-panel"}/`);
+ const autoFixLinks = computed({
+   get: () => form.compatibility === "ikuai-v4" || form.compatibility === "subpath",
+   set: (enabled: boolean) => { form.compatibility = enabled ? "subpath" : ""; },
+@@ -115,7 +115,7 @@ function trustCertificate() {
+ }
+ function clearTrust() { cancelProbe(); form.tls_fingerprint = ""; form.tls_trust_target = ""; probeResult.value = null; }
+ function certificateDate(value: string) { return new Date(value).toLocaleString("zh-CN"); }
+-const entry = (path: string) => `${location.origin}/app/nginx-web/proxy/${path}/`;
++const entry = (path: string) => `${location.origin}/app/nginx-tunnel/proxy/${path}/`;
+ const routeAdvancedOnOpen = ref(false);
+ function show(route?: GatewayRoute) {
+   routeAdvancedOnOpen.value = !!(route?.use_gateway_base || route?.page_fallback);
+@@ -216,7 +216,7 @@ async function remove(route: GatewayRoute) {
+       <div class="modal-body"><div v-if="error" class="notice danger" role="alert">{{ error }}</div>
+         <form id="gateway-form" class="form-grid modal-form-grid" @submit.prevent="save">
+           <div class="field full"><label for="gateway-name">服务名称</label><input id="gateway-name" v-model.trim="form.name" class="input" required maxlength="80" placeholder="例如：音乐服务" /></div>
+-          <div class="field full"><label for="gateway-path">服务路径</label><input id="gateway-path" v-model.trim="form.path" class="input" required pattern="[a-z0-9][a-z0-9\-]{0,47}" title="使用小写字母、数字或连字符，以字母或数字开头" maxlength="48" placeholder="例如：music" /><small v-if="form.path" class="field-help gateway-preview">访问路径 · /app/nginx-web/proxy/{{ form.path }}/</small></div>
++          <div class="field full"><label for="gateway-path">服务路径</label><input id="gateway-path" v-model.trim="form.path" class="input" required pattern="[a-z0-9][a-z0-9\-]{0,47}" title="使用小写字母、数字或连字符，以字母或数字开头" maxlength="48" placeholder="例如：music" /><small v-if="form.path" class="field-help gateway-preview">访问路径 · /app/nginx-tunnel/proxy/{{ form.path }}/</small></div>
+           <div class="field full"><label for="gateway-target">转发地址</label><input id="gateway-target" v-model.trim="form.target" @input="form.trust_first_certificate = false" class="input" type="url" required placeholder="http://127.0.0.1:4533" /><small class="field-help">填写可信设备的 HTTP 或 HTTPS 地址。</small></div>
+           <div class="field full gateway-link-field">
+             <span class="gateway-option-name">
+diff --git a/web/tests/gateway-compat.test.mjs b/web/tests/gateway-compat.test.mjs
+index 832bd50..38bee5d 100644
+--- a/web/tests/gateway-compat.test.mjs
++++ b/web/tests/gateway-compat.test.mjs
+@@ -17,7 +17,7 @@ function device(id='one', storage=makeStorage(), styleClass) {
+   class Connection { constructor(...args){calls.push(['connection',...args]);} }
+   const context = vm.createContext({URL, Request, Element, Document, XMLHttpRequest:XHR, WebSocket:Connection, EventSource:Connection,
+     HTMLLinkElement:Resource, HTMLScriptElement:Resource, HTMLImageElement:Resource, HTMLFormElement:Resource, HTMLAnchorElement:Resource, HTMLIFrameElement:Resource, HTMLSourceElement:Resource, HTMLVideoElement:Resource,
+-    location:{host:'nas.example',protocol:'https:'},document:Object.assign(new Document(),{baseURI:'https://nas.example/app/nginx-web/proxy/'+id+'/pages/view.html'}),
++    location:{host:'nas.example',protocol:'https:'},document:Object.assign(new Document(),{baseURI:'https://nas.example/app/nginx-tunnel/proxy/'+id+'/pages/view.html'}),
+     localStorage:storage,sessionStorage:makeStorage(), fetch(...args){calls.push(['fetch',...args]);return Promise.resolve();},open(...args){calls.push(['open',...args]);},history:{pushState(...args){calls.push(['push',...args]);},replaceState(...args){calls.push(['replace',...args]);}}
+   });
+   if (styleClass) {
+@@ -25,28 +25,28 @@ function device(id='one', storage=makeStorage(), styleClass) {
+     context.document.documentElement = {style: new styleClass()};
+   }
+   context.window=context;
+-  vm.runInContext(source.replace('__GATEWAY_PREFIX__',JSON.stringify('/app/nginx-web/proxy/'+id)).replace('__GATEWAY_COOKIE_PREFIX__',JSON.stringify('ngw_'+id+'_')).replace('__GATEWAY_TARGET__',JSON.stringify('http://192.168.1.2:8080/admin')),context);
++  vm.runInContext(source.replace('__GATEWAY_PREFIX__',JSON.stringify('/app/nginx-tunnel/proxy/'+id)).replace('__GATEWAY_COOKIE_PREFIX__',JSON.stringify('ngw_'+id+'_')).replace('__GATEWAY_TARGET__',JSON.stringify('http://192.168.1.2:8080/admin')),context);
+   return {context,calls,run: code=>vm.runInContext(code,context)};
+ }
+ 
+ test('arbitrary API paths, target URLs, requests and streaming APIs stay in the selected service',async()=>{
+  const d=device();
+  await d.run(`fetch('/cgi/status'); fetch('http://192.168.1.2:8080/admin/api/state'); fetch('https://cdn.example/api/public'); fetch(new Request('https://nas.example/api/write',{method:'POST',body:'unchanged'})); new XMLHttpRequest().open('GET','/RPC2'); new WebSocket('ws://192.168.1.2:8080/admin/events'); new EventSource('/subscribe');`);
+- assert.equal(d.calls[0][1],'https://nas.example/app/nginx-web/proxy/one/cgi/status');
+- assert.equal(d.calls[1][1],'https://nas.example/app/nginx-web/proxy/one/api/state');
++ assert.equal(d.calls[0][1],'https://nas.example/app/nginx-tunnel/proxy/one/cgi/status');
++ assert.equal(d.calls[1][1],'https://nas.example/app/nginx-tunnel/proxy/one/api/state');
+  assert.equal(d.calls[2][1],'https://cdn.example/api/public');
+- const req=d.calls[3][1]; assert.equal(req.url,'https://nas.example/app/nginx-web/proxy/one/api/write');assert.equal(req.method,'POST');assert.equal(await req.text(),'unchanged');
+- assert.equal(d.calls[4][2],'https://nas.example/app/nginx-web/proxy/one/RPC2');
+- assert.equal(d.calls[5][1],'wss://nas.example/app/nginx-web/proxy/one/events');
+- assert.equal(d.calls[6][1],'https://nas.example/app/nginx-web/proxy/one/subscribe');
++ const req=d.calls[3][1]; assert.equal(req.url,'https://nas.example/app/nginx-tunnel/proxy/one/api/write');assert.equal(req.method,'POST');assert.equal(await req.text(),'unchanged');
++ assert.equal(d.calls[4][2],'https://nas.example/app/nginx-tunnel/proxy/one/RPC2');
++ assert.equal(d.calls[5][1],'wss://nas.example/app/nginx-tunnel/proxy/one/events');
++ assert.equal(d.calls[6][1],'https://nas.example/app/nginx-tunnel/proxy/one/subscribe');
+ });
+ 
+ test('Hash navigation, external resources and relative directories retain their meaning',()=>{
+  const d=device();
+  d.run(`history.replaceState(null,'','#/login'); history.pushState(null,'','/settings'); window.open('https://docs.example/help'); const image=new HTMLImageElement();image.src='../img/a.png';const link=new HTMLLinkElement();link.href='/assets/chunk.css';`);
+- assert.equal(d.calls[0][3],'#/login');assert.equal(d.calls[1][3],'https://nas.example/app/nginx-web/proxy/one/settings');assert.equal(d.calls[2][1],'https://docs.example/help');
+- assert.equal(d.run('image.src'),'https://nas.example/app/nginx-web/proxy/one/img/a.png');
+- assert.equal(d.run('link.href'),'https://nas.example/app/nginx-web/proxy/one/assets/chunk.css');
++ assert.equal(d.calls[0][3],'#/login');assert.equal(d.calls[1][3],'https://nas.example/app/nginx-tunnel/proxy/one/settings');assert.equal(d.calls[2][1],'https://docs.example/help');
++ assert.equal(d.run('image.src'),'https://nas.example/app/nginx-tunnel/proxy/one/img/a.png');
++ assert.equal(d.run('link.href'),'https://nas.example/app/nginx-tunnel/proxy/one/assets/chunk.css');
+ });
+ 
+ test('device storage and cookies stay separate from NAS and other services',()=>{
+@@ -72,13 +72,13 @@ test('dynamic CSS resource URLs follow their service before the browser loads th
+   }
+   const d = device('photos', makeStorage(), Style);
+   const style = d.context.document.documentElement.style;
+-  const prefix = 'https://nas.example/app/nginx-web/proxy/photos';
++  const prefix = 'https://nas.example/app/nginx-tunnel/proxy/photos';
+   style.backgroundImage = 'linear-gradient(red, blue), url("/photo one.webp?v=1#preview")';
+   assert.equal(style.backgroundImage, 'linear-gradient(red, blue), url("' + prefix + '/photo%20one.webp?v=1#preview")');
+   style.setProperty('--wallpaper', "url('http://192.168.1.2:8080/admin/one.jpg')", 'important');
+   assert.equal(style.getPropertyValue('--wallpaper'), 'url("' + prefix + '/one.jpg")');
+   assert.equal(style.priorities.get('--wallpaper'), 'important');
+-  const original = `content:'url(/literal)'; /* url(/comment) */ mask:url(#icon);background:url(../relative.png),url(//cdn.example/a.png),url("data:image/svg+xml,%3Csvg%3E"),url(/app/nginx-web/proxy/photos/a.png)`;
++  const original = `content:'url(/literal)'; /* url(/comment) */ mask:url(#icon);background:url(../relative.png),url(//cdn.example/a.png),url("data:image/svg+xml,%3Csvg%3E"),url(/app/nginx-tunnel/proxy/photos/a.png)`;
+   style.cssText = original;
+   assert.equal(style.cssText, original);
+   assert.equal(d.run(`const el = new Element(); el.setAttribute('style', 'background: URL( /photo.jpg )'); el.style`), 'background: url("' + prefix + '/photo.jpg")');
