@@ -108,6 +108,21 @@ CLOUDFLARE_TUNNEL_SRC=E:/WorkSpace/08_Nas/cloudflare-tunnel \
 - FPK 版本号 = `<core VERSION>-<revision>`；fnpack 1.3.3 仅接受
   `x.y.z` / `x.y.z-r`（最多 4 段纯整数，每段 ≤6 位）。
 
+## FnDepot 外部应用源（V2）
+
+本仓库根目录的 [`fnpack.json`](fnpack.json) 是 FnDepot V2 格式的应用源索引：
+
+- 源名 `nginx-tunnel`，作者 `runoober`，分类「系统工具 / 编程开发」。
+- CI 构建并发布 GitHub Release 后，`scripts/update-fndepot.py` 自动把新版本
+  （下载直链 + 真实 sha256 + size）写入 `fnpack.json` 并 commit 回仓库。
+- 飞牛客户端（FnDepot 客户端 ≥ 0.0.7）添加外部源：
+
+  ```
+  https://github.com/runoober/nginx-web-tunnel
+  ```
+
+  或 `fnpack.json` 的直链即可在线安装 `nginx-tunnel`。
+
 ## 当前状态与待办
 
 已完成：骨架、双源锁定、打包骨架、合并生命周期、构建脚本、补丁机制、CI 工作流，

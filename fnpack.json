@@ -1,0 +1,24 @@
+{
+  "schema_version": "2",
+  "source_info": {
+    "name": "nginx-tunnel",
+    "author": "runoober",
+    "description": "nginx-tunnel 合并包发布源：Nginx 可视化管理 + Cloudflare Tunnel，一个 FPK 统一安装。",
+    "homepage": "https://github.com/runoober/nginx-web-tunnel"
+  },
+  "apps": {
+    "nginx-tunnel": {
+      "display_name": "nginx-tunnel",
+      "desc": "可视化管理 Nginx，内置 Cloudflare Tunnel 管理。<br>• Nginx 管理：HTTP/HTTPS 反向代理、TCP/UDP 转发、ACME 证书、负载均衡与运行分析。<br>• Cloudflare Tunnel：账号与令牌管理、隧道创建、ingress 路由、自动 CNAME、cloudflared 进程守护。<br>• 统一入口：tunnel 页面经同源代理嵌入左侧面板，无跨域、无端口暴露。",
+      "platform": ["x86"],
+      "categories": ["系统工具", "编程开发"],
+      "icon_url": "packaging/fnos/ICON_256.PNG",
+      "run_as": "package",
+      "install_type": "",
+      "is_docker": false,
+      "maintainer": "runoober",
+      "maintainer_url": "https://github.com/runoober",
+      "releases": {}
+    }
+  }
+}

@@ -93,3 +93,23 @@ jobs:
               --notes-file notes.md \
               --target "$GITHUB_SHA"
           fi
+
+      - name: Update FnDepot index (fnpack.json)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(ls dist | head -1)
+          TAG="v$VERSION"
+          FPK=$(find dist/"$VERSION" -name '*.fpk' | head -1)
+          ASSET_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/$(basename "$FPK")"
+          python3 scripts/update-fndepot.py "$VERSION" "$FPK" "$ASSET_URL"
+          git config user.name "workbuddy-bot"
+          git config user.email "workbuddy-bot@users.noreply.github.com"
+          git add fnpack.json
+          if git diff --cached --quiet; then
+            echo "fnpack.json unchanged, nothing to commit"
+          else
+            git commit -m "chore: update FnDepot index for $VERSION"
+            git push
+          fi
