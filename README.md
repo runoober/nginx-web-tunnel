@@ -25,7 +25,7 @@ sources.lock                    两个上游的 commit/version + 包修订号
 scripts/
   resolve-sources.py            按 lock 解析两个源码（支持本地 override）
   apply-patches.sh              幂等应用补丁
-  version.py                    <core VERSION>-r<revision>
+  version.py                    <core VERSION>-<revision>（fnpack 要求 x.y.z[-r]，全整数）
   build.sh                      全流程构建（fnpack 1.3.3, unsigned）
   verify-fpk.sh                 FPK 结构自检
 patches/

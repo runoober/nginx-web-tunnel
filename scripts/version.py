@@ -1,4 +1,4 @@
-"""Compute the merged package version: <core VERSION>-r<revision>."""
+"""Compute the merged package version: <core VERSION>-<revision> (fnpack format x.y.z[-r], integers only)."""
 import json
 import pathlib
 import subprocess
@@ -17,7 +17,7 @@ def main():
     )
     core_version = (core / "VERSION").read_text().strip()
     revision = lock["package"]["revision"]
-    print(f"{core_version}-r{revision}")
+    print(f"{core_version}-{revision}")
 
 
 if __name__ == "__main__":
