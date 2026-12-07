@@ -34,6 +34,17 @@
               "size": 58444410
             }
           }
+        },
+        "0.7.3-3": {
+          "changelog": "",
+          "updated_at": "2026-12-08T01:14:39+08:00",
+          "packages": {
+            "all": {
+              "download_url": "https://github.com/runoober/nginx-web-tunnel/releases/download/v0.7.3-3/nginx-tunnel-0.7.3-3-x86_64.fpk",
+              "sha256": "7f0a7fce8740ce31431afca29ccb0893ec57fd38656ed11a83259ff8ab8556bf",
+              "size": 58420275
+            }
+          }
         }
       }
     }
