@@ -68,8 +68,8 @@ TUNNEL_BASE_PATH="${TUNNEL_BASE_PATH:-/app/nginx-tunnel/tunnel/}"
   VITE_BASE_PATH="$TUNNEL_BASE_PATH" "$PNPM" build)
 [ -f "$TUNNEL_WEB/dist/index.html" ] || fatal "tunnel web dist missing"
 # Verify the base path was actually baked in (guard against patch drift).
-grep -qF "$TUNNEL_BASE_PATH/assets/" "$TUNNEL_WEB/dist/index.html" || \
-  fatal "tunnel web base path not applied (check patch 02-subpath-api.patch)"
+grep -qF "${TUNNEL_BASE_PATH%/}/assets/" "$TUNNEL_WEB/dist/index.html" || \
+  fatal "tunnel web base path not applied (check patches/cloudflare-tunnel/01-tunnel-integration.patch)"
 
 # cloudflared sha + version from the upstream lock in the tunnel checkout.
 CLOUDFLARED_SHA_FILE="$TUNNEL/fpk/third_party/cloudflared.sha256"
