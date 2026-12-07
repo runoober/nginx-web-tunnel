@@ -1,3 +1,44 @@
+diff --git a/CONTRACT.md b/CONTRACT.md
+index 3e83f4e..f108552 100644
+--- a/CONTRACT.md
++++ b/CONTRACT.md
+@@ -168,13 +168,20 @@ Status codes: 200, 201, 202, 204, 400, 401, 404, 409, 412, 502, 504.
+ ```json
+ {"accountId":"a1b2...","apiTokenSet":true,"apiTokenPreview":"••••1d8a",
+  "protocol":"quic","edgeIpVersion":"auto","autoConnect":true,
+- "autoReconnect":true,"maxReconnect":10,"logRetentionDays":30,"maxLogLines":2000}
++ "autoReconnect":true,"maxReconnect":10,"logRetentionDays":30,"maxLogLines":2000,
++ "externalApiEnabled":false,"externalApiPort":18960}
+ ```
+ `PUT /settings` accepts the same fields plus optional `apiToken` (empty/absent keeps
+ the current token). Validation: accountId 32 hex chars (or empty when unconfigured),
+ protocol in `auto|quic|http2`, edgeIpVersion in `auto|4|6`, maxReconnect 0–50,
+ logRetentionDays 1–365, maxLogLines 200–10000. Returns the new settings DTO.
+ 
++`externalApiEnabled` / `externalApiPort` (fnOS merged package) control the opt-in
++external TCP listener for Bearer-key HTTP API clients. When disabled (the default)
++no TCP port is listened on; the panel is reached through the in-package unix
++socket via a same-origin proxy instead. Port must be 1024–65535 when enabled.
++Changes take effect on the next process start.
++
+ `POST /settings/verify` body `{accountId?,apiToken?}` (absent fields use saved
+ values) →
+ ```json
+@@ -210,6 +217,14 @@ Validation is server-side; the UI mirrors it but never replaces it.
+ ```
+ `action` is `created|updated|unchanged`.
+ 
++`GET /zones` → the Cloudflare zones the configured token can read (served from
++the client's zone cache; unconfigured account yields `{"zones":[]}`):
++```json
++{"zones":[{"id":"023e105f...","name":"example.com"}]}
++```
++The route editor uses it to offer a zone picker + subdomain input; when the
++call fails the UI falls back to a plain hostname field.
++
+ `GET /runtime` → Runtime
+ ```json
+ {"state":"connected","tunnelId":"...","tunnelName":"fnos-main",
 diff --git a/server/cmd/cloudflare-tunnel/main.go b/server/cmd/cloudflare-tunnel/main.go
 index 23c7069..bcece8c 100644
 --- a/server/cmd/cloudflare-tunnel/main.go
@@ -52,8 +93,44 @@ index 23c7069..bcece8c 100644
  	go func() {
  		time.Sleep(bootDelay)
  		if err := bootConnect(context.Background(), st, sup, cloudAPI); err != nil {
+diff --git a/server/internal/httpapi/handlers_meta.go b/server/internal/httpapi/handlers_meta.go
+index c4504cd..e203179 100644
+--- a/server/internal/httpapi/handlers_meta.go
++++ b/server/internal/httpapi/handlers_meta.go
+@@ -80,6 +80,31 @@ type activityResponse struct {
+ 	Items []model.Activity `json:"items"`
+ }
+ 
++type zonesResponse struct {
++	Zones []model.Zone `json:"zones"`
++}
++
++// handleZonesList exposes the Cloudflare zones the configured token can read.
++// The client caches zones with ZoneTTL, so this stays cheap even when the
++// route drawer is opened repeatedly. An unconfigured account yields an empty
++// list instead of an error, letting the UI fall back to manual input.
++func (s *Server) handleZonesList(w http.ResponseWriter, r *http.Request) {
++	current := s.store.Settings()
++	if !current.Configured() {
++		writeJSON(w, http.StatusOK, zonesResponse{Zones: []model.Zone{}})
++		return
++	}
++	zones, err := s.cloud.ListZones(r.Context(), current.APIToken)
++	if err != nil {
++		writeAPIError(w, err)
++		return
++	}
++	if zones == nil {
++		zones = []model.Zone{}
++	}
++	writeJSON(w, http.StatusOK, zonesResponse{Zones: zones})
++}
++
+ func (s *Server) handleActivity(w http.ResponseWriter, _ *http.Request) {
+ 	items := s.store.Activity()
+ 	if items == nil {
 diff --git a/server/internal/httpapi/handlers_settings.go b/server/internal/httpapi/handlers_settings.go
-index 6eca6e9..4378617 100644
+index 6eca6e9..f20d312 100644
 --- a/server/internal/httpapi/handlers_settings.go
 +++ b/server/internal/httpapi/handlers_settings.go
 @@ -21,6 +21,9 @@ type settingsView struct {
@@ -101,16 +178,126 @@ index 6eca6e9..4378617 100644
  	if next.MaxLogLines < 200 || next.MaxLogLines > 10000 {
  		return model.NewError(http.StatusBadRequest, "validation_failed", "maxLogLines must be between 200 and 10000")
  	}
++	// The port only matters while the external API listener is enabled; any
++	// value saved while it is off is ignored (and re-validated on enable).
 +	if next.ExternalAPIEnabled {
 +		if next.ExternalAPIPort < 1024 || next.ExternalAPIPort > 65535 {
 +			return model.NewError(http.StatusBadRequest, "validation_failed", "externalApiPort must be between 1024 and 65535 when externalApiEnabled is on")
 +		}
-+	} else if next.ExternalAPIPort != 0 && (next.ExternalAPIPort < 1024 || next.ExternalAPIPort > 65535) {
-+		return model.NewError(http.StatusBadRequest, "validation_failed", "externalApiPort must be between 1024 and 65535")
 +	}
  	return nil
  }
  
+diff --git a/server/internal/httpapi/server.go b/server/internal/httpapi/server.go
+index 8db5861..fa4ff61 100644
+--- a/server/internal/httpapi/server.go
++++ b/server/internal/httpapi/server.go
+@@ -121,6 +121,7 @@ func (s *Server) Handler() http.Handler {
+ 		{"GET /api/v1/tunnels/{id}/routes", s.handleRoutesGet},
+ 		{"PUT /api/v1/tunnels/{id}/routes", s.handleRoutesPut},
+ 		{"POST /api/v1/dns", s.handleDNS},
++		{"GET /api/v1/zones", s.handleZonesList},
+ 		{"GET /api/v1/runtime", s.handleRuntimeGet},
+ 		{"POST /api/v1/runtime/connect", s.handleRuntimeConnect},
+ 		{"POST /api/v1/runtime/disconnect", s.handleRuntimeDisconnect},
+diff --git a/server/internal/httpapi/server_test.go b/server/internal/httpapi/server_test.go
+index c2532f6..ff26688 100644
+--- a/server/internal/httpapi/server_test.go
++++ b/server/internal/httpapi/server_test.go
+@@ -548,3 +548,93 @@ func TestSettingsPutNeverReturnsToken(t *testing.T) {
+ 		t.Fatalf("empty token wiped the saved one: %+v", view)
+ 	}
+ }
++
++func TestZonesList(t *testing.T) {
++	ts, st := newTestServer(t)
++	jar, _ := cookiejar.New(nil)
++	client := &http.Client{Jar: jar}
++	res, err := client.Get(ts.URL + "/")
++	if err != nil {
++		t.Fatalf("GET /: %v", err)
++	}
++	_ = res.Body.Close()
++
++	res, err = client.Get(ts.URL + "/api/v1/zones")
++	if err != nil {
++		t.Fatalf("GET zones: %v", err)
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		t.Fatalf("status = %d, want 200", res.StatusCode)
++	}
++	var view zonesResponse
++	if err := json.NewDecoder(res.Body).Decode(&view); err != nil {
++		t.Fatalf("decode: %v", err)
++	}
++	if len(view.Zones) != 1 || view.Zones[0].Name != "example.com" || view.Zones[0].ID != "zone-1" {
++		t.Fatalf("unexpected zones: %+v", view.Zones)
++	}
++
++	// An unconfigured account yields an empty list, not an error, so the UI
++	// can fall back to manual hostname entry.
++	settings := st.Settings()
++	settings.AccountID = ""
++	settings.APIToken = ""
++	if err := st.SaveSettings(settings); err != nil {
++		t.Fatalf("SaveSettings: %v", err)
++	}
++	res, err = client.Get(ts.URL + "/api/v1/zones")
++	if err != nil {
++		t.Fatalf("GET zones after reset: %v", err)
++	}
++	defer res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		t.Fatalf("status = %d, want 200", res.StatusCode)
++	}
++	var empty zonesResponse
++	if err := json.NewDecoder(res.Body).Decode(&empty); err != nil {
++		t.Fatalf("decode: %v", err)
++	}
++	if len(empty.Zones) != 0 {
++		t.Fatalf("expected empty zones, got %+v", empty.Zones)
++	}
++}
++
++func TestSettingsExternalAPIPortValidation(t *testing.T) {
++	ts, _ := newTestServer(t)
++	jar, _ := cookiejar.New(nil)
++	client := &http.Client{Jar: jar}
++	res, err := client.Get(ts.URL + "/")
++	if err != nil {
++		t.Fatalf("GET /: %v", err)
++	}
++	_ = res.Body.Close()
++
++	// Disabled listener: the port is irrelevant and any value is accepted,
++	// including the default zero.
++	put := func(body string) int {
++		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/settings", strings.NewReader(body))
++		req.Header.Set("Content-Type", "application/json")
++		res, err := client.Do(req)
++		if err != nil {
++			t.Fatalf("PUT settings: %v", err)
++		}
++		defer res.Body.Close()
++		return res.StatusCode
++	}
++	if code := put(`{"externalApiEnabled":false,"externalApiPort":0}`); code != http.StatusOK {
++		t.Fatalf("disabled with port 0: status = %d, want 200", code)
++	}
++	if code := put(`{"externalApiEnabled":false,"externalApiPort":54321}`); code != http.StatusOK {
++		t.Fatalf("disabled with arbitrary port: status = %d, want 200", code)
++	}
++	if code := put(`{"externalApiEnabled":true,"externalApiPort":0}`); code != http.StatusBadRequest {
++		t.Fatalf("enabled with port 0: status = %d, want 400", code)
++	}
++	if code := put(`{"externalApiEnabled":true,"externalApiPort":80}`); code != http.StatusBadRequest {
++		t.Fatalf("enabled with privileged port: status = %d, want 400", code)
++	}
++	if code := put(`{"externalApiEnabled":true,"externalApiPort":18960}`); code != http.StatusOK {
++		t.Fatalf("enabled with valid port: status = %d, want 200", code)
++	}
++}
 diff --git a/server/internal/store/store.go b/server/internal/store/store.go
 index f43b77f..9097040 100644
 --- a/server/internal/store/store.go
@@ -154,12 +341,322 @@ index cf20056..bdfccde 100644
    <script>
      (function () {
        try {
+diff --git a/web/src/components/RouteDrawer.vue b/web/src/components/RouteDrawer.vue
+index 2081ef0..d7d2196 100644
+--- a/web/src/components/RouteDrawer.vue
++++ b/web/src/components/RouteDrawer.vue
+@@ -1,11 +1,13 @@
+ <script setup lang="ts">
+-import { computed, nextTick, ref, watch } from 'vue'
++import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+ import Icon from './Icon.vue'
+ import OverlayLayer from './OverlayLayer.vue'
+ import PlusMinusIcon from './PlusMinusIcon.vue'
++import SelectControl from './SelectControl.vue'
+ import SwitchControl from './SwitchControl.vue'
++import { api } from '../lib/client'
+ import { shortId } from '../lib/format'
+-import type { Route } from '../types'
++import type { CloudflareZone, Route } from '../types'
+ 
+ const props = defineProps<{
+   mode: 'add' | 'edit'
+@@ -23,7 +25,61 @@ const emit = defineEmits<{
+   save: [payload: { hostname: string; path: string; service: string; autoDns: boolean }]
+ }>()
+ 
+-const hostname = ref(props.initial?.hostname ?? '')
++// Hostname entry: when the Cloudflare zone list is reachable, the user picks a
++// zone and only types the subdomain; otherwise the full hostname is manual.
++const manualHostname = ref(props.initial?.hostname ?? '')
++const zones = ref<CloudflareZone[]>([])
++const zonePick = ref('') // '' = manual full hostname
++const subdomain = ref('')
++const subInput = ref<HTMLInputElement | null>(null)
++
++const selectedZone = computed(() => zones.value.find((z) => z.name === zonePick.value) || null)
++
++/** The left input of the hostname row: subdomain in zone mode, full hostname otherwise. */
++const hostnameInput = computed({
++  get: () => (selectedZone.value ? subdomain.value : manualHostname.value),
++  set: (value: string) => {
++    if (selectedZone.value) subdomain.value = value
++    else manualHostname.value = value
++  },
++})
++
++const hostname = computed(() => {
++  if (!selectedZone.value) return manualHostname.value
++  const sub = subdomain.value.trim().toLowerCase()
++  return sub ? `${sub}.${selectedZone.value.name}` : selectedZone.value.name
++})
++
++const zoneOptions = computed(() => [
++  ...zones.value.map((zone) => ({ value: zone.name, label: zone.name })),
++  { value: '', label: '手动输入完整域名' },
++])
++
++/** Longest-suffix split of a hostname against the known zones (null = no match). */
++function splitHostname(host: string): { zone: string; sub: string } | null {
++  const value = host.trim().toLowerCase()
++  if (!value) return null
++  const matches = zones.value
++    .filter((zone) => value === zone.name || value.endsWith(`.${zone.name}`))
++    .sort((a, b) => b.name.length - a.name.length)
++  const zone = matches[0]
++  if (!zone) return null
++  const sub = value === zone.name ? '' : value.slice(0, -(zone.name.length + 1))
++  return { zone: zone.name, sub }
++}
++
++let zonesAbort: AbortController | null = null
++
++function nginxServiceUrl(rule: NginxListener): string {
++  // Prefer the explicit bind address from the nginx rule; a wildcard listener
++  // is reached via the LAN address the panel itself was opened with.
++  const bound = (rule.listen_ipv4 || '').trim()
++  const host =
++    bound && bound !== '0.0.0.0' && bound !== '::'
++      ? bound
++      : window.location.hostname || '127.0.0.1'
++  return `http://${host}:${rule.listen_port}`
++}
+ const service = ref(props.initial?.service ?? '')
+ const path = ref(props.initial?.path && props.initial.path !== '/' ? props.initial.path : '')
+ const autoDns = ref(props.mode === 'add' ? props.autoDnsDefault : false)
+@@ -32,12 +88,110 @@ const serviceError = ref('')
+ const pathError = ref('')
+ const advancedOpen = ref(Boolean(props.initial?.path && props.initial.path !== '/'))
+ 
+-const hostInput = ref<HTMLInputElement | null>(null)
++
++// Optional picker fed by the nginx-web core (same origin under the fnOS
++// gateway in the merged package). Fetch failures (standalone deployment,
++// missing permission) simply hide the picker — manual entry always works.
++interface NginxListener {
++  id: string
++  name: string
++  enabled: boolean
++  domains: string[]
++  listen_ipv4?: string
++  listen_port: number
++}
++
++const nginxListeners = ref<NginxListener[]>([])
++const nginxPick = ref('')
++let nginxFetch: AbortController | null = null
++
++// BASE_URL is "/app/nginx-tunnel/tunnel/" in the merged package and "/" when
++// deployed standalone; the nginx-web API only exists in the former.
++const nginxApiBase = (() => {
++  const base = import.meta.env.BASE_URL
++  return base.endsWith('/tunnel/') ? base.slice(0, -'tunnel/'.length) : null
++})()
++
++function nginxRuleLabel(rule: NginxListener): string {
++  const domains = (rule.domains || []).filter(Boolean).join(', ')
++  return `${rule.name || rule.id}（${domains || '未设域名'} → ${nginxServiceUrl(rule)}）`
++}
++
++const nginxOptions = computed(() => [
++  { value: '', label: '手动输入服务地址' },
++  ...nginxListeners.value.map((rule) => ({ value: rule.id, label: nginxRuleLabel(rule) })),
++])
++
++watch(nginxPick, (id) => {
++  if (!id) return
++  const rule = nginxListeners.value.find((item) => item.id === id)
++  if (!rule) return
++  service.value = nginxServiceUrl(rule)
++  serviceError.value = ''
++})
++
++onMounted(async () => {
++  zonesAbort = new AbortController()
++  // Zone list for the domain picker (server-side cached; failures fall back
++  // to the plain full-hostname input).
++  void (async () => {
++    try {
++      const res = await api.zones()
++      zones.value = res.zones || []
++      if (zones.value.length) {
++        if (props.initial?.hostname) {
++          const split = splitHostname(props.initial.hostname)
++          if (split) {
++            zonePick.value = split.zone
++            subdomain.value = split.sub
++          } else {
++            zonePick.value = ''
++            manualHostname.value = props.initial.hostname
++          }
++        } else {
++          zonePick.value = zones.value[0].name
++        }
++      }
++    } catch {
++      zones.value = []
++    }
++  })()
++  if (!nginxApiBase) return
++  nginxFetch = zonesAbort
++  try {
++    const res = await fetch(nginxApiBase + 'api/rules', {
++      headers: { Accept: 'application/json' },
++      signal: zonesAbort.signal,
++    })
++    if (!res.ok) return
++    const data: unknown = await res.json()
++    if (!Array.isArray(data)) return
++    nginxListeners.value = (data as NginxListener[]).filter(
++      (rule) =>
++        rule &&
++        typeof rule.id === 'string' &&
++        rule.enabled !== false &&
++        Number(rule.listen_port) > 0,
++    )
++  } catch {
++    // Not running behind the nginx-web core (or no admin session): manual entry only.
++  }
++})
++
++onBeforeUnmount(() => {
++  zonesAbort?.abort()
++})
+ 
+ const title = computed(() => (props.mode === 'edit' ? '编辑路由' : '添加路由'))
+ const eyebrow = computed(() => (props.mode === 'edit' ? '编辑' : '新增'))
+ 
+-watch(hostname, () => {
++watch(manualHostname, () => {
++  hostError.value = ''
++})
++watch(subdomain, () => {
++  hostError.value = ''
++})
++watch(zonePick, () => {
+   hostError.value = ''
+ })
+ watch(service, () => {
+@@ -50,8 +204,13 @@ watch(path, () => {
+ function validate(): boolean {
+   const host = hostname.value.trim().toLowerCase()
+   let ok = true
+-  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+-    hostError.value = '请输入有效域名，例如 app.example.com'
++  if (selectedZone.value && !subdomain.value.trim()) {
++    hostError.value = '请输入子域名'
++    ok = false
++  } else if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
++    hostError.value = selectedZone.value
++      ? '子域名仅支持字母、数字和连字符，例如 app 或 api.v2'
++      : '请输入有效域名，例如 app.example.com'
+     ok = false
+   } else if (
+     props.existingHostnames.some(
+@@ -73,7 +232,7 @@ function validate(): boolean {
+   if (!ok) {
+     void nextTick(() => {
+       const first = document.querySelector<HTMLInputElement>('.drawer .field.has-error .input')
+-      ;(first || hostInput.value)?.focus()
++      ;(first || subInput.value)?.focus()
+     })
+   }
+   return ok
+@@ -91,12 +250,12 @@ function submit() {
+ }
+ 
+ function onOpened() {
+-  void nextTick(() => hostInput.value?.focus())
++  void nextTick(() => subInput.value?.focus())
+ }
+ </script>
+ 
+ <template>
+-  <OverlayLayer kind="drawer" initial-focus="#route-host" @close="emit('close')" @opened="onOpened">
++  <OverlayLayer kind="drawer" initial-focus="#route-sub" @close="emit('close')" @opened="onOpened">
+     <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="route-drawer-title">
+       <div class="drawer-head">
+         <div>
+@@ -111,20 +270,42 @@ function onOpened() {
+       <form class="drawer-body" novalidate @submit.prevent="submit">
+         <div class="form-grid">
+           <div class="field" :class="{ 'has-error': hostError }">
+-            <label for="route-host">域名</label>
+-            <input
+-              id="route-host"
+-              ref="hostInput"
+-              v-model="hostname"
+-              class="input mono"
+-              name="hostname"
+-              placeholder="app.example.com"
+-              autocomplete="off"
+-              spellcheck="false"
++            <label for="route-sub">{{ selectedZone ? '子域名' : '域名' }}</label>
++            <div class="hostname-row">
++              <input
++                id="route-sub"
++                ref="subInput"
++                v-model="hostnameInput"
++                class="input mono hostname-input"
++                name="hostname"
++                :placeholder="selectedZone ? 'app' : 'app.example.com'"
++                autocomplete="off"
++                spellcheck="false"
++                :disabled="submitting"
++              />
++              <span v-if="selectedZone" class="hostname-dot" aria-hidden="true">.</span>
++              <SelectControl
++                v-if="zoneOptions.length > 1"
++                v-model="zonePick"
++                :options="zoneOptions"
++                aria-label="主域名"
++                class="hostname-zone"
++                :disabled="submitting"
++              />
++            </div>
++            <span v-if="selectedZone" class="hint">完整访问地址：{{ subdomain.trim() || 'app' }}.{{ selectedZone.name }}</span>
++            <span v-else class="hint">需要已托管在 Cloudflare 的域名；保存后可自动创建 CNAME。</span>
++            <span class="error">{{ hostError || (selectedZone ? '请输入子域名' : '请输入有效域名，例如 app.example.com') }}</span>
++          </div>
++          <div v-if="nginxOptions.length > 1" class="field">
++            <label>nginx 监听配置（可选）</label>
++            <SelectControl
++              v-model="nginxPick"
++              :options="nginxOptions"
++              aria-label="从 nginx 监听配置选择"
+               :disabled="submitting"
+             />
+-            <span class="hint">需要已托管在 Cloudflare 的域名；保存后可自动创建 CNAME。</span>
+-            <span class="error">{{ hostError || '请输入有效域名，例如 app.example.com' }}</span>
++            <span class="hint">选择一条 nginx 反代规则，自动填入「本机地址:监听端口」；流量经 nginx 转发到上游。</span>
+           </div>
+           <div class="field" :class="{ 'has-error': serviceError }">
+             <label for="route-service">内网服务</label>
+@@ -195,3 +376,15 @@ function onOpened() {
+     </aside>
+   </OverlayLayer>
+ </template>
++
++<style scoped>
++.hostname-row { display: flex; align-items: stretch; gap: 8px; }
++.hostname-row .hostname-input { flex: 1; min-width: 0; }
++.hostname-dot { flex: none; align-self: center; font-family: var(--font-mono); font-size: 16px; font-weight: 700; color: var(--ink-3); user-select: none; }
++.hostname-zone { width: 230px; flex: none; }
++@media (max-width: 520px) {
++  .hostname-row { flex-wrap: wrap; }
++  .hostname-dot { display: none; }
++  .hostname-zone { width: 100%; }
++}
++</style>
 diff --git a/web/src/lib/api.ts b/web/src/lib/api.ts
-index 2174ea9..7f06ba1 100644
+index 2174ea9..0acb848 100644
 --- a/web/src/lib/api.ts
 +++ b/web/src/lib/api.ts
-@@ -25,7 +25,9 @@ import type {
+@@ -23,9 +23,12 @@ import type {
+   TunnelToken,
+   VerifyRequest,
    VerifyResult,
++  ZoneList,
  } from '../types'
  
 -const API_BASE = '/api/v1'
@@ -169,8 +666,62 @@ index 2174ea9..7f06ba1 100644
  
  export class ApiError extends Error {
    readonly status: number
+@@ -135,6 +138,7 @@ export interface ApiClient {
+   routes(tunnelId: string): Promise<RoutesResponse>
+   saveRoutes(tunnelId: string, body: RoutesUpdate): Promise<RoutesResponse>
+   createDns(tunnelId: string, hostname: string): Promise<DnsResult>
++  zones(): Promise<ZoneList>
+   runtime(): Promise<Runtime>
+   connect(tunnelId: string): Promise<RuntimeConnectResult>
+   disconnect(): Promise<RuntimeConnectResult>
+@@ -171,6 +175,7 @@ export const realApi: ApiClient = {
+     }),
+   createDns: (tunnelId, hostname) =>
+     request<DnsResult>('/dns', { method: 'POST', body: JSON.stringify({ tunnelId, hostname }) }),
++  zones: () => request<ZoneList>('/zones'),
+   runtime: () => request<Runtime>('/runtime'),
+   connect: (tunnelId) =>
+     request<RuntimeConnectResult>('/runtime/connect', {
+diff --git a/web/src/lib/mock.ts b/web/src/lib/mock.ts
+index dc34b27..9851cd2 100644
+--- a/web/src/lib/mock.ts
++++ b/web/src/lib/mock.ts
+@@ -26,6 +26,7 @@ import type {
+   Settings,
+   Tunnel,
+   TunnelList,
++  ZoneList,
+ } from '../types'
+ 
+ const VERSION = '2026.10.7-11'
+@@ -93,6 +94,8 @@ let settings: Settings = {
+   maxReconnect: 10,
+   logRetentionDays: 30,
+   maxLogLines: 2000,
++  externalApiEnabled: false,
++  externalApiPort: 18960,
+ }
+ 
+ let fakeToken = 'cf_demo_' + randomHex(24)
+@@ -540,6 +543,16 @@ export function createMockApi(): ApiClient {
+       return result
+     },
+ 
++    async zones(): Promise<ZoneList> {
++      await delay(180)
++      return {
++        zones: [
++          { id: randomHex(32), name: 'example.com' },
++          { id: randomHex(32), name: 'home.example.net' },
++        ],
++      }
++    },
++
+     async runtime(): Promise<Runtime> {
+       await delay(120)
+       return runtimeView()
 diff --git a/web/src/types.ts b/web/src/types.ts
-index b6b765e..ce1c204 100644
+index b6b765e..935370d 100644
 --- a/web/src/types.ts
 +++ b/web/src/types.ts
 @@ -48,6 +48,8 @@ export interface Settings {
@@ -191,10 +742,34 @@ index b6b765e..ce1c204 100644
    /** Only present when the user typed a new token. */
    apiToken?: string
  }
+@@ -99,6 +103,16 @@ export interface TunnelList {
+   tunnels: Tunnel[]
+ }
+ 
++/** A Cloudflare zone the configured API token can read (for the domain picker). */
++export interface CloudflareZone {
++  id: string
++  name: string
++}
++
++export interface ZoneList {
++  zones: CloudflareZone[]
++}
++
+ export interface TunnelToken {
+   token: string
+ }
 diff --git a/web/src/views/SettingsView.vue b/web/src/views/SettingsView.vue
-index 45bc77c..556b2eb 100644
+index 45bc77c..d360ea3 100644
 --- a/web/src/views/SettingsView.vue
 +++ b/web/src/views/SettingsView.vue
+@@ -1,5 +1,5 @@
+ <script setup lang="ts">
+-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
++import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+ import { onBeforeRouteLeave } from 'vue-router'
+ import Icon from '../components/Icon.vue'
+ import PageHead from '../components/PageHead.vue'
 @@ -28,6 +28,8 @@ const form = reactive({
    maxReconnect: 10,
    logRetentionDays: 30,
@@ -204,21 +779,38 @@ index 45bc77c..556b2eb 100644
  })
  
  const baseline = ref<Settings | null>(null)
-@@ -96,6 +98,13 @@ const reconnectError = computed(() => {
+@@ -96,6 +98,30 @@ const reconnectError = computed(() => {
    return ''
  })
  
 +const externalApiPortError = computed(() => {
++  // The port is irrelevant while the listener is off (any saved value is
++  // ignored and re-validated when the switch is turned back on).
++  if (!form.externalApiEnabled) return ''
 +  const value = Number(form.externalApiPort)
 +  if (!Number.isFinite(value) || !Number.isInteger(value)) return '端口必须是整数'
 +  if (value < 1024 || value > 65535) return '端口必须在 1024–65535 之间'
 +  return ''
 +})
 +
++// Turning the listener back on with an unset/invalid port pre-fills the
++// documented default instead of blocking the save.
++watch(
++  () => form.externalApiEnabled,
++  (enabled) => {
++    if (enabled) {
++      const value = Number(form.externalApiPort)
++      if (!Number.isInteger(value) || value < 1024 || value > 65535) {
++        form.externalApiPort = 18960
++      }
++    }
++  },
++)
++
  const dirty = computed(() => {
    const base = baseline.value
    if (!base) return false
-@@ -108,7 +117,9 @@ const dirty = computed(() => {
+@@ -108,7 +134,9 @@ const dirty = computed(() => {
      form.autoReconnect !== base.autoReconnect ||
      Number(form.maxReconnect) !== base.maxReconnect ||
      Number(form.logRetentionDays) !== base.logRetentionDays ||
@@ -229,7 +821,7 @@ index 45bc77c..556b2eb 100644
    )
  })
  
-@@ -139,6 +150,8 @@ function hydrate(settings: Settings) {
+@@ -139,6 +167,8 @@ function hydrate(settings: Settings) {
    form.maxReconnect = settings.maxReconnect
    form.logRetentionDays = settings.logRetentionDays
    form.maxLogLines = settings.maxLogLines
@@ -238,7 +830,7 @@ index 45bc77c..556b2eb 100644
    baseline.value = { ...settings }
    accountTouched.value = false
    tokenVisible.value = false
-@@ -165,6 +178,8 @@ function buildPayload(): SettingsUpdate {
+@@ -165,6 +195,8 @@ function buildPayload(): SettingsUpdate {
      maxReconnect: Number(form.maxReconnect),
      logRetentionDays: Number(form.logRetentionDays),
      maxLogLines: Number(form.maxLogLines),
@@ -247,7 +839,7 @@ index 45bc77c..556b2eb 100644
    }
    if (form.apiToken) payload.apiToken = form.apiToken
    return payload
-@@ -173,8 +188,8 @@ function buildPayload(): SettingsUpdate {
+@@ -173,8 +205,8 @@ function buildPayload(): SettingsUpdate {
  async function save() {
    if (!dirty.value || saving.value) return
    accountTouched.value = true
@@ -258,7 +850,7 @@ index 45bc77c..556b2eb 100644
      saveError.value = message
      toast(message, 'error')
      return
-@@ -499,6 +514,45 @@ onBeforeUnmount(() => {
+@@ -499,6 +531,45 @@ onBeforeUnmount(() => {
      </section>
  
      <section class="card settings-card reveal" style="--i: 4">
@@ -294,7 +886,7 @@ index 45bc77c..556b2eb 100644
 +              aria-label="对外 API 端口"
 +              :disabled="!form.externalApiEnabled"
 +            />
-+            <span class="error">{{ externalApiPortError || '端口范围 1024–65535' }}</span>
++            <span class="error">{{ externalApiPortError || (form.externalApiEnabled ? '端口范围 1024–65535' : '已停用，端口值不生效') }}</span>
 +          </div>
 +        </div>
 +      </div>
@@ -304,7 +896,7 @@ index 45bc77c..556b2eb 100644
        <div class="card-head">
          <div>
            <h3>外观</h3>
-@@ -534,7 +588,7 @@ onBeforeUnmount(() => {
+@@ -534,7 +605,7 @@ onBeforeUnmount(() => {
        </div>
      </section>
  
@@ -313,7 +905,7 @@ index 45bc77c..556b2eb 100644
        <div class="card-head">
          <div>
            <h3>日志</h3>
-@@ -571,7 +625,7 @@ onBeforeUnmount(() => {
+@@ -571,7 +642,7 @@ onBeforeUnmount(() => {
        </div>
      </section>
  
@@ -322,7 +914,7 @@ index 45bc77c..556b2eb 100644
        <div class="card-head">
          <div>
            <h3>存储位置</h3>
-@@ -607,7 +661,7 @@ onBeforeUnmount(() => {
+@@ -607,7 +678,7 @@ onBeforeUnmount(() => {
        </div>
      </section>
  
@@ -355,29 +947,3 @@ index 9a5b739..ab4ce2c 100644
    },
 +  }
  })
-diff --git a/CONTRACT.md b/CONTRACT.md
-index 3e83f4e..7165a93 100644
---- a/CONTRACT.md
-+++ b/CONTRACT.md
-@@ -168,13 +168,20 @@ Status codes: 200, 201, 202, 204, 400, 401, 404, 409, 412, 502, 504.
- ```json
- {"accountId":"a1b2...","apiTokenSet":true,"apiTokenPreview":"••••1d8a",
-  "protocol":"quic","edgeIpVersion":"auto","autoConnect":true,
-- "autoReconnect":true,"maxReconnect":10,"logRetentionDays":30,"maxLogLines":2000}
-+ "autoReconnect":true,"maxReconnect":10,"logRetentionDays":30,"maxLogLines":2000,
-+ "externalApiEnabled":false,"externalApiPort":18960}
- ```
- `PUT /settings` accepts the same fields plus optional `apiToken` (empty/absent keeps
- the current token). Validation: accountId 32 hex chars (or empty when unconfigured),
- protocol in `auto|quic|http2`, edgeIpVersion in `auto|4|6`, maxReconnect 0–50,
- logRetentionDays 1–365, maxLogLines 200–10000. Returns the new settings DTO.
- 
-+`externalApiEnabled` / `externalApiPort` (fnOS merged package) control the opt-in
-+external TCP listener for Bearer-key HTTP API clients. When disabled (the default)
-+no TCP port is listened on; the panel is reached through the in-package unix
-+socket via a same-origin proxy instead. Port must be 1024–65535 when enabled.
-+Changes take effect on the next process start.
-+
- `POST /settings/verify` body `{accountId?,apiToken?}` (absent fields use saved
- values) →
- ```json
