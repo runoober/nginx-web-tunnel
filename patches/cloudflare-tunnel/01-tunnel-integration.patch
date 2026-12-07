@@ -1,8 +1,8 @@
 diff --git a/CONTRACT.md b/CONTRACT.md
-index 3e83f4e..f108552 100644
+index 3e83f4e..0f4b63c 100644
 --- a/CONTRACT.md
 +++ b/CONTRACT.md
-@@ -168,13 +168,20 @@ Status codes: 200, 201, 202, 204, 400, 401, 404, 409, 412, 502, 504.
+@@ -168,13 +168,21 @@ Status codes: 200, 201, 202, 204, 400, 401, 404, 409, 412, 502, 504.
  ```json
  {"accountId":"a1b2...","apiTokenSet":true,"apiTokenPreview":"••••1d8a",
   "protocol":"quic","edgeIpVersion":"auto","autoConnect":true,
@@ -19,12 +19,13 @@ index 3e83f4e..f108552 100644
 +external TCP listener for Bearer-key HTTP API clients. When disabled (the default)
 +no TCP port is listened on; the panel is reached through the in-package unix
 +socket via a same-origin proxy instead. Port must be 1024–65535 when enabled.
-+Changes take effect on the next process start.
++Changes are hot-applied: saving settings (re)opens, rebinds or closes the
++listener immediately, without a process restart.
 +
  `POST /settings/verify` body `{accountId?,apiToken?}` (absent fields use saved
  values) →
  ```json
-@@ -210,6 +217,14 @@ Validation is server-side; the UI mirrors it but never replaces it.
+@@ -210,6 +218,14 @@ Validation is server-side; the UI mirrors it but never replaces it.
  ```
  `action` is `created|updated|unchanged`.
  
@@ -40,7 +41,7 @@ index 3e83f4e..f108552 100644
  ```json
  {"state":"connected","tunnelId":"...","tunnelName":"fnos-main",
 diff --git a/server/cmd/cloudflare-tunnel/main.go b/server/cmd/cloudflare-tunnel/main.go
-index 23c7069..bcece8c 100644
+index 23c7069..1e88b64 100644
 --- a/server/cmd/cloudflare-tunnel/main.go
 +++ b/server/cmd/cloudflare-tunnel/main.go
 @@ -138,10 +138,28 @@ func run(cfg config.Config) error {
@@ -73,26 +74,124 @@ index 23c7069..bcece8c 100644
  	httpServer := &http.Server{
  		Handler:           srv.Handler(),
  		ReadHeaderTimeout: 10 * time.Second,
-@@ -151,6 +169,19 @@ func run(cfg config.Config) error {
+@@ -151,6 +169,12 @@ func run(cfg config.Config) error {
  	go func() { serveErr <- httpServer.Serve(listener) }()
  	log.Printf("listening on http://%s (demo=%t, cloudflared=%q)", cfg.Listen, cfg.Demo, version)
  
-+	// Opt-in external HTTP API listener for Bearer-key clients. Stored in
-+	// settings and applied on process start; the unix socket keeps serving the
-+	// panel regardless of this switch.
-+	if settings.ExternalAPIEnabled && settings.ExternalAPIPort > 0 {
-+		extListener, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", settings.ExternalAPIPort))
-+		if err != nil {
-+			log.Printf("warning: external API listener disabled: %v", err)
-+		} else {
-+			go func() { serveErr <- httpServer.Serve(extListener) }()
-+			log.Printf("external API listening on http://0.0.0.0:%d", settings.ExternalAPIPort)
-+		}
-+	}
++	// Opt-in external HTTP API listener for Bearer-key clients, reconciled
++	// against the stored settings (hot-applied: later settings saves re-run
++	// this through applySettings). The unix socket keeps serving the panel
++	// regardless of this switch.
++	srv.ApplyExternalAPI(settings)
 +
  	go func() {
  		time.Sleep(bootDelay)
  		if err := bootConnect(context.Background(), st, sup, cloudAPI); err != nil {
+@@ -178,6 +202,7 @@ func run(cfg config.Config) error {
+ 	if err := httpServer.Shutdown(ctx); err != nil {
+ 		log.Printf("warning: http shutdown incomplete: %v", err)
+ 	}
++	srv.CloseExternalAPI()
+ 	if cfg.DemoRoot != "" {
+ 		_ = os.RemoveAll(cfg.DemoRoot)
+ 	}
+diff --git a/server/internal/httpapi/external_api.go b/server/internal/httpapi/external_api.go
+new file mode 100644
+index 0000000..077b014
+--- /dev/null
++++ b/server/internal/httpapi/external_api.go
+@@ -0,0 +1,91 @@
++package httpapi
++
++import (
++	"errors"
++	"fmt"
++	"log"
++	"net"
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/latte03/cloudflare-tunnel/server/internal/store"
++)
++
++// The external HTTP API is an opt-in TCP listener for Bearer-key clients on
++// the LAN. It serves the same handler as the main listener, so enabling it
++// must be an explicit decision — the unix socket channel used by the panel
++// stays up regardless of this switch.
++//
++// The listener is hot-applied: ApplyExternalAPI reconciles the running state
++// with the given settings, so saving settings in the panel takes effect
++// immediately without a process restart. A failed bind only logs a warning;
++// it never takes the whole server down.
++
++type externalAPIState struct {
++	mu       sync.Mutex
++	srv      *http.Server
++	listener net.Listener
++	port     int
++}
++
++// ApplyExternalAPI reconciles the external TCP listener with the settings:
++// closes it when disabled or when the port changed, (re)opens it when enabled.
++// Safe to call concurrently; used both at process start and after settings
++// saves.
++func (s *Server) ApplyExternalAPI(settings store.Settings) {
++	want := settings.ExternalAPIEnabled &&
++		settings.ExternalAPIPort > 0 && settings.ExternalAPIPort <= 65535
++
++	s.extAPI.mu.Lock()
++	defer s.extAPI.mu.Unlock()
++
++	// Stop the current listener when it is unwanted or on a stale port.
++	// srv.Close also tears down accepted keep-alive connections, so a rebound
++	// port is genuinely unreachable afterwards.
++	if s.extAPI.srv != nil && (!want || settings.ExternalAPIPort != s.extAPI.port) {
++		_ = s.extAPI.srv.Close() // Serve returns http.ErrServerClosed and exits quietly
++		s.extAPI.srv = nil
++		s.extAPI.listener = nil
++		s.extAPI.port = 0
++		log.Printf("external API listener stopped")
++	}
++	if !want || s.extAPI.srv != nil {
++		return
++	}
++
++	addr := fmt.Sprintf("0.0.0.0:%d", settings.ExternalAPIPort)
++	l, err := net.Listen("tcp", addr)
++	if err != nil {
++		log.Printf("warning: external API listener disabled: %v", err)
++		return
++	}
++	s.extAPI.listener = l
++	s.extAPI.port = settings.ExternalAPIPort
++	hs := &http.Server{
++		Handler:           s.Handler(),
++		ReadHeaderTimeout: 10 * time.Second,
++		IdleTimeout:       120 * time.Second,
++	}
++	s.extAPI.srv = hs
++	go func() {
++		if err := hs.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
++			// Logged, not fatal: the panel (unix socket / main listener) is
++			// independent of this listener.
++			log.Printf("external API server error: %v", err)
++		}
++	}()
++	log.Printf("external API listening on http://%s", addr)
++}
++
++// CloseExternalAPI stops the external listener (process shutdown).
++func (s *Server) CloseExternalAPI() {
++	s.extAPI.mu.Lock()
++	defer s.extAPI.mu.Unlock()
++	if s.extAPI.srv != nil {
++		_ = s.extAPI.srv.Close()
++		s.extAPI.srv = nil
++		s.extAPI.listener = nil
++		s.extAPI.port = 0
++	}
++}
 diff --git a/server/internal/httpapi/handlers_meta.go b/server/internal/httpapi/handlers_meta.go
 index c4504cd..e203179 100644
 --- a/server/internal/httpapi/handlers_meta.go
@@ -130,14 +229,14 @@ index c4504cd..e203179 100644
  	items := s.store.Activity()
  	if items == nil {
 diff --git a/server/internal/httpapi/handlers_settings.go b/server/internal/httpapi/handlers_settings.go
-index 6eca6e9..f20d312 100644
+index 6eca6e9..6048c9b 100644
 --- a/server/internal/httpapi/handlers_settings.go
 +++ b/server/internal/httpapi/handlers_settings.go
 @@ -21,6 +21,9 @@ type settingsView struct {
  	MaxReconnect     int    `json:"maxReconnect"`
  	LogRetentionDays int    `json:"logRetentionDays"`
  	MaxLogLines      int    `json:"maxLogLines"`
-+	// External HTTP API listener (opt-in). Takes effect after restart.
++	// External HTTP API listener (opt-in). Hot-applied on save.
 +	ExternalAPIEnabled bool `json:"externalApiEnabled"`
 +	ExternalAPIPort    int  `json:"externalApiPort"`
  }
@@ -174,7 +273,7 @@ index 6eca6e9..f20d312 100644
  	if err := validateSettings(next); err != nil {
  		writeAPIError(w, err)
  		return
-@@ -172,6 +185,13 @@ func validateSettings(next store.Settings) error {
+@@ -172,11 +185,20 @@ func validateSettings(next store.Settings) error {
  	if next.MaxLogLines < 200 || next.MaxLogLines > 10000 {
  		return model.NewError(http.StatusBadRequest, "validation_failed", "maxLogLines must be between 200 and 10000")
  	}
@@ -188,11 +287,29 @@ index 6eca6e9..f20d312 100644
  	return nil
  }
  
+-// applySettings pushes the runtime relevant parts into the supervisor.
++// applySettings pushes the runtime relevant parts into the supervisor and
++// hot-applies the external API listener.
+ func (s *Server) applySettings(next store.Settings) {
++	s.ApplyExternalAPI(next)
+ 	if s.engine == nil {
+ 		return
+ 	}
 diff --git a/server/internal/httpapi/server.go b/server/internal/httpapi/server.go
-index 8db5861..fa4ff61 100644
+index 8db5861..190d6ec 100644
 --- a/server/internal/httpapi/server.go
 +++ b/server/internal/httpapi/server.go
-@@ -121,6 +121,7 @@ func (s *Server) Handler() http.Handler {
+@@ -70,6 +70,9 @@ type Server struct {
+ 	routeCount    int
+ 	routeCountAt  time.Time
+ 	routeCountKey string
++
++	// Opt-in external HTTP API TCP listener (hot-applied, see external_api.go).
++	extAPI externalAPIState
+ }
+ 
+ // New builds the HTTP layer. Engine may be attached later with SetEngine.
+@@ -121,6 +124,7 @@ func (s *Server) Handler() http.Handler {
  		{"GET /api/v1/tunnels/{id}/routes", s.handleRoutesGet},
  		{"PUT /api/v1/tunnels/{id}/routes", s.handleRoutesPut},
  		{"POST /api/v1/dns", s.handleDNS},
@@ -201,10 +318,20 @@ index 8db5861..fa4ff61 100644
  		{"POST /api/v1/runtime/connect", s.handleRuntimeConnect},
  		{"POST /api/v1/runtime/disconnect", s.handleRuntimeDisconnect},
 diff --git a/server/internal/httpapi/server_test.go b/server/internal/httpapi/server_test.go
-index c2532f6..ff26688 100644
+index c2532f6..15e8d46 100644
 --- a/server/internal/httpapi/server_test.go
 +++ b/server/internal/httpapi/server_test.go
-@@ -548,3 +548,93 @@ func TestSettingsPutNeverReturnsToken(t *testing.T) {
+@@ -4,7 +4,9 @@ import (
+ 	"bufio"
+ 	"context"
+ 	"encoding/json"
++	"fmt"
+ 	"io"
++	"net"
+ 	"net/http"
+ 	"net/http/cookiejar"
+ 	"net/http/httptest"
+@@ -548,3 +550,169 @@ func TestSettingsPutNeverReturnsToken(t *testing.T) {
  		t.Fatalf("empty token wiped the saved one: %+v", view)
  	}
  }
@@ -296,6 +423,82 @@ index c2532f6..ff26688 100644
 +	}
 +	if code := put(`{"externalApiEnabled":true,"externalApiPort":18960}`); code != http.StatusOK {
 +		t.Fatalf("enabled with valid port: status = %d, want 200", code)
++	}
++}
++
++
++func TestExternalAPIHotApply(t *testing.T) {
++	ts, _ := newTestServer(t)
++	jar, _ := cookiejar.New(nil)
++	client := &http.Client{Jar: jar, Timeout: 3 * time.Second}
++	res, err := client.Get(ts.URL + "/")
++	if err != nil {
++		t.Fatalf("GET /: %v", err)
++	}
++	_ = res.Body.Close()
++
++	// Reserve two free ports, then release them so the settings PUT can bind.
++	reserve := func() int {
++		l, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatalf("reserve port: %v", err)
++		}
++		defer l.Close()
++		return l.Addr().(*net.TCPAddr).Port
++	}
++	portA, portB := reserve(), reserve()
++
++	put := func(body string) {
++		req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/v1/settings", strings.NewReader(body))
++		req.Header.Set("Content-Type", "application/json")
++		res, err := client.Do(req)
++		if err != nil {
++			t.Fatalf("PUT settings(%s): %v", body, err)
++		}
++		defer res.Body.Close()
++		if res.StatusCode != http.StatusOK {
++			t.Fatalf("PUT settings(%s): status = %d, want 200", body, res.StatusCode)
++		}
++	}
++
++	// A fresh client per probe: no pooled keep-alive connections may mask
++	// whether the TCP port is genuinely dialable.
++	reachable := func(port int) bool {
++		probe := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
++		res, err := probe.Get(fmt.Sprintf("http://127.0.0.1:%d/api/v1/health", port))
++		if err != nil {
++			return false
++		}
++		_ = res.Body.Close()
++		return res.StatusCode == http.StatusOK
++	}
++
++	// The listener opens synchronously inside the PUT handler, so the port is
++	// reachable as soon as the save returns.
++	put(fmt.Sprintf(`{"externalApiEnabled":true,"externalApiPort":%d}`, portA))
++	if !reachable(portA) {
++		t.Fatalf("port %d not reachable after enabling", portA)
++	}
++
++	// Rebinding moves the listener: the old port refuses, the new one serves.
++	put(fmt.Sprintf(`{"externalApiEnabled":true,"externalApiPort":%d}`, portB))
++	if reachable(portA) {
++		t.Fatalf("port %d still reachable after rebinding", portA)
++	}
++	if !reachable(portB) {
++		t.Fatalf("port %d not reachable after rebinding", portB)
++	}
++
++	// Disabling closes the listener immediately.
++	put(`{"externalApiEnabled":false,"externalApiPort":0}`)
++	if reachable(portB) {
++		t.Fatalf("port %d still reachable after disabling", portB)
++	}
++
++	// Re-enabling re-opens on the saved port.
++	put(fmt.Sprintf(`{"externalApiEnabled":true,"externalApiPort":%d}`, portA))
++	if !reachable(portA) {
++		t.Fatalf("port %d not reachable after re-enabling", portA)
 +	}
 +}
 diff --git a/server/internal/store/store.go b/server/internal/store/store.go
@@ -760,7 +963,7 @@ index b6b765e..935370d 100644
    token: string
  }
 diff --git a/web/src/views/SettingsView.vue b/web/src/views/SettingsView.vue
-index 45bc77c..d360ea3 100644
+index 45bc77c..2feef04 100644
 --- a/web/src/views/SettingsView.vue
 +++ b/web/src/views/SettingsView.vue
 @@ -1,5 +1,5 @@
@@ -863,7 +1066,7 @@ index 45bc77c..d360ea3 100644
 +      <div class="setting-row">
 +        <div class="setting-copy">
 +          <strong>启用对外 API</strong>
-+          <small>关闭时不监听任何 TCP 端口，物理隔离最安全；修改保存后重启应用生效。</small>
++          <small>关闭时不监听任何 TCP 端口，物理隔离最安全；修改保存后立即生效。</small>
 +        </div>
 +        <div class="setting-control">
 +          <SwitchControl v-model="form.externalApiEnabled" label="启用对外 API" />
