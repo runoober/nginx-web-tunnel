@@ -43,7 +43,7 @@ jobs:
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Build unsigned FPK
-        run: ./scripts/build.sh --mode standard x86
+        run: bash scripts/build.sh --mode standard x86
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
