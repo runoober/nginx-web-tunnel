@@ -1,9 +1,23 @@
 # nginx-web + cloudflare-tunnel 合并 FPK
 
-把 `chenpingonline/nginx-web` 和 `latte03/cloudflare-tunnel` 打进**一个 fnOS 安装包**：
+把 [chenpingonline/nginx-web](https://github.com/chenpingonline/nginx-web) 和
+[latte03/cloudflare-tunnel](https://github.com/latte03/cloudflare-tunnel) 打进**一个 fnOS 安装包**：
 使用独立应用身份 `appname=nginx-tunnel`（与原 nginx-web 是两个应用，需单独安装，不互相升级），一个 `cmd/main` 统一管理
 `nginx-web-server`、`nginx`、`cloudflare-tunnel-server`、`cloudflared` 四个进程，
 tunnel 页面经同源代理嵌入左侧面板，无跨域、无对外端口暴露。
+
+## 上游项目
+
+本仓库**不含任何上游源码**，只保存锁定版本（`sources.lock`）与集成补丁（`patches/`）：
+
+| 项目 | 角色 | 链接 |
+|---|---|---|
+| nginx-web | 核心：Nginx 可视化管理（反代 / 证书 / 流量监控），Go + Vue | [chenpingonline/nginx-web](https://github.com/chenpingonline/nginx-web) |
+| nginx-web-fnos | nginx-web 的原 FPK 打包仓库（打包脚本的上游参考） | [chenpingonline/nginx-web-fnos](https://github.com/chenpingonline/nginx-web-fnos) |
+| cloudflare-tunnel | Cloudflare Tunnel 管理面板（Go server + Vue SPA） | [latte03/cloudflare-tunnel](https://github.com/latte03/cloudflare-tunnel) |
+
+当前锁定：core `0.7.3` @ `6c5a863`、tunnel `2026.10.7-11` @ `d26ed4e`
+（以 [`sources.lock`](sources.lock) 实时内容为准）。
 
 ## 设计要点
 
@@ -31,12 +45,16 @@ scripts/
 patches/
   cloudflare-tunnel/
     01-tunnel-integration.patch unix socket 监听 + SPA 子路径部署
+                                + 域名选择器（GET /api/v1/zones）
                                 + 对外 API 开关/端口（存储/API/设置页 UI）
-                                + CONTRACT.md 同步              [后端已过测试]
+                                + CONTRACT.md 同步              [go test 全过]
   nginx-web/
     01-tunnel-integration.patch 左侧面板"Cloudflare Tunnel"菜单 + 图标
                                 + /app/nginx-tunnel/tunnel/* 同源反向代理
                                 （→ unix socket，SSE 流式透传）  [Linux 编译通过]
+    02-appname-prefix.patch     core 内硬编码 /app/nginx-web → /app/nginx-tunnel
+    03-appname-token.patch      飞牛授权目录查询 appName 取 TRIM_APP_NAME
+                                （修复改名后 HTTP 403）          [vet/build 过]
 packaging/fnos/                 合并后的 manifest/config/cmd/ui
 .github/workflows/
   sync-upstream.yml             定时检测上游 commit 并更新 lock
@@ -78,25 +96,30 @@ CLOUDFLARE_TUNNEL_SRC=E:/WorkSpace/08_Nas/cloudflare-tunnel \
 产物：`dist/<version>/nginx-tunnel-<version>-<arch>.fpk` + `.sha256`。
 `build.sh` **永不安装**到 NAS。
 
-## 自动更新
+## 自动更新（只跟版本发布）
 
-- `sync-upstream.yml` 每 6 小时 `git ls-remote` 两个上游的分支 HEAD，
-  与 `sources.lock` 不同则更新 commit 并 push。
+- `sync-upstream.yml` 每 6 小时 `git ls-remote` 两个上游的分支 HEAD；
+  HEAD 版本号与 `sources.lock` 一致（只是普通代码提交）则**跳过**，
+  上游**发布新版本**（core `VERSION` / tunnel `fpk/manifest` 变化）才更新
+  commit + version 并自动 `package.revision +1`，随后触发构建。
 - push 触发 `build-fpk.yml`（也支持手动 `workflow_dispatch`），
   构建 unsigned FPK 并上传 artifact。
 - 上游改动若导致补丁打不上，构建会失败并停止——这是有意为之。
+- FPK 版本号 = `<core VERSION>-<revision>`；fnpack 1.3.3 仅接受
+  `x.y.z` / `x.y.z-r`（最多 4 段纯整数，每段 ≤6 位）。
 
 ## 当前状态与待办
 
 已完成：骨架、双源锁定、打包骨架、合并生命周期、构建脚本、补丁机制、CI 工作流，
-以及两侧全部集成补丁（左侧面板 + 同源代理 + 子路径 API + 对外 API 开关）。
-验证情况：两个补丁在干净缓存上可干净应用且幂等；tunnel 后端 `go build` + `go vet` +
-全量 `go test` 通过；nginx-web 后端 GOOS=linux 交叉编译通过。
+以及两侧全部集成补丁（左侧面板 + 同源代理 + 子路径 API + 对外 API 开关/端口
++ 路由抽屉的域名选择器与 nginx 监听回填）。
+验证情况：补丁在干净 checkout 上可干净应用且幂等；tunnel 后端 `go build` +
+`go vet` + 全量 `go test` 通过；nginx-web 后端 GOOS=linux 交叉编译通过；
+tunnel 前端 `pnpm typecheck` + `VITE_BASE_PATH` 子路径构建通过。
 
 待办（实机验证为主）：
-1. 装 tunnel web 依赖后跑一次前端构建，确认子路径补丁产物正确。
-2. 实机验证 fnpack 1.3.3 与合并 manifest、api-scope 下 Unix socket 权限。
-3. `build-fpk.yml` 里 `FNPACK_SHA256` 目前是占位符，需填 1.3.3 的真实 sha256。
-4. 可选增强：路由抽屉"从 nginx-web 监听配置选择"（父页面 postMessage 传入选项）。
+1. 实机验证 fnpack 1.3.3 与合并 manifest、api-scope 下 Unix socket 权限。
+2. 实机验证路由抽屉的 nginx 监听选择器与 Cloudflare 域名选择器。
+3. `build-fpk.yml` 签名流水线：正式发布需飞牛开发者证书（CI 目前只产出 unsigned）。
 
 所有产出均为 unsigned，需在有证书的构建机签名后才能正式安装。
