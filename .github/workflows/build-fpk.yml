@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -51,3 +51,45 @@ jobs:
           name: merged-fpk
           path: dist/**
           if-no-files-found: error
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(ls dist | head -1)
+          TAG="v$VERSION"
+          FILES=$(find dist/"$VERSION" -type f | sort)
+          echo "release $TAG: $FILES"
+
+          # Release notes: source pins from sources.lock + unsigned warning.
+          python3 - "$TAG" "$GITHUB_WORKSPACE/notes.md" <<'PY'
+          import json, sys
+          tag, out = sys.argv[1], sys.argv[2]
+          lock = json.load(open('sources.lock'))
+          s = lock['sources']
+          lines = [
+              f'合并包 nginx-tunnel（{tag.lstrip("v")}）自动构建。',
+              '',
+              f'- core (nginx-web): [{s["core"]["version"]} @ `{s["core"]["commit"][:10]}`]'
+              f'({s["core"]["repository"].removesuffix(".git")}/tree/{s["core"]["commit"]})',
+              f'- tunnel (cloudflare-tunnel): [{s["tunnel"]["version"]} @ `{s["tunnel"]["commit"][:10]}`]'
+              f'({s["tunnel"]["repository"].removesuffix(".git")}/tree/{s["tunnel"]["commit"]})',
+              f'- package revision: {lock["package"]["revision"]}',
+              '',
+              '> ⚠️ **unsigned 包**：未附带飞牛开发者签名，仅用于测试；',
+              '> 正式安装需在有证书的构建机上用 fnpack 签名。',
+          ]
+          open(out, 'w').write('\n'.join(lines) + '\n')
+          PY
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Same version rebuilt: replace assets in place.
+            gh release upload "$TAG" $FILES --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" $FILES \
+              --title "nginx-tunnel $VERSION" \
+              --notes-file notes.md \
+              --target "$GITHUB_SHA"
+          fi
