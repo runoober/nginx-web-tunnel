@@ -63,6 +63,7 @@ start_web() {
   [ -x "$WEB_BIN" ] || { set_error "nginx-tunnel 管理程序不存在或无法执行：$WEB_BIN"; return 1; }
   FNPROXY_SOCKET="$WEB_SOCKET" \
   NGINX_WEB_TUNNEL_SOCKET="$TUNNEL_SOCKET" \
+  TRIM_APP_NAME="nginx-tunnel" \
   nohup "$WEB_BIN" serve >> "$WEB_LOG" 2>&1 &
   local pid=$! count=0
   echo "$pid" > "$WEB_PID"
