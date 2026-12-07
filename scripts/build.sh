@@ -123,7 +123,8 @@ for arch in "${ARCHES[@]}"; do
   # Render manifest version + platform + changelog.
   python3 - "$STAGE" "$VERSION" "$PLATFORM" "$ROOT" <<'PY'
 import pathlib,re,sys
-stage,version,platform,root=map(pathlib.Path,sys.argv[1:5])
+stage,root=pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[4])
+version,platform=sys.argv[2],sys.argv[3]
 text=(stage/'manifest.template').read_text()
 text=text.replace('@PACKAGE_VERSION@',version).replace('@PLATFORM@',platform)
 notes=[]
