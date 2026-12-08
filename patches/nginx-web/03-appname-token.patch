@@ -2,16 +2,21 @@ diff --git a/internal/pathsecurity/authorized_roots.go b/internal/pathsecurity/a
 index 79ad9f5..f79ac5a 100644
 --- a/internal/pathsecurity/authorized_roots.go
 +++ b/internal/pathsecurity/authorized_roots.go
-@@ -53,7 +53,15 @@ func currentAuthorizedRoots() ([]string, error) {
+@@ -53,7 +53,20 @@ func currentAuthorizedRoots() ([]string, error) {
  }
  
  func queryAuthorizedRoots(client *http.Client, token string) ([]string, error) {
 -	body := []byte(`{"req":"trim.file.getSharedAccessibleFolders","appName":"nginx-web","data":{}}`)
 +	// The fnOS Open API gateway validates the declared appName against the app
 +	// identity bound to TRIM_API_TOKEN. Deployment may rename the package (the
-+	// merged nginx-tunnel package does), so cmd/main exports the installed
-+	// manifest name; fall back to the upstream default when unset.
-+	appName := strings.TrimSpace(os.Getenv("TRIM_APP_NAME"))
++	// merged nginx-tunnel package does), so prefer the platform-provided
++	// TRIM_APPNAME, which is also available to init lifecycle callbacks.
++	// TRIM_APP_NAME is kept for the existing serve path; upstream default is
++	// the last resort.
++	appName := strings.TrimSpace(os.Getenv("TRIM_APPNAME"))
++	if appName == "" {
++		appName = strings.TrimSpace(os.Getenv("TRIM_APP_NAME"))
++	}
 +	if appName == "" {
 +		appName = "nginx-web"
 +	}
@@ -29,12 +34,15 @@ index 9f104d9..ff16910 100644
  }
 +
 +func TestAppNameFollowsEnvironment(t *testing.T) {
-+	for _, tc := range []struct{ env, want string }{
-+		{"nginx-tunnel", "nginx-tunnel"},
-+		{"", "nginx-web"},
-+		{"   ", "nginx-web"},
++	for _, tc := range []struct {
++		name, standard, legacy, want string
++	}{
++		{"platform standard wins", "nginx-tunnel", "legacy-name", "nginx-tunnel"},
++		{"legacy fallback", "", "nginx-tunnel", "nginx-tunnel"},
++		{"upstream default", "", "", "nginx-web"},
++		{"whitespace ignored", "   ", "", "nginx-web"},
 +	} {
-+		t.Run(tc.env, func(t *testing.T) {
++		t.Run(tc.name, func(t *testing.T) {
 +			got := ""
 +			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +				var body struct {
@@ -50,11 +58,8 @@ index 9f104d9..ff16910 100644
 +			old := authorizationClient
 +			authorizationClient = &http.Client{Transport: authorizationTestTransport{server.URL, http.DefaultTransport}, Timeout: time.Second}
 +			t.Cleanup(func() { authorizationClient = old })
-+			if tc.env == "" {
-+				t.Setenv("TRIM_APP_NAME", "")
-+			} else {
-+				t.Setenv("TRIM_APP_NAME", tc.env)
-+			}
++			t.Setenv("TRIM_APPNAME", tc.standard)
++			t.Setenv("TRIM_APP_NAME", tc.legacy)
 +			if _, err := queryAuthorizedRoots(authorizationClient, "token"); err != nil {
 +				t.Fatalf("query: %v", err)
 +			}

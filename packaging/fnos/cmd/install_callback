@@ -113,7 +113,10 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-if output=$("$BIN" init --recover-config 2>&1); then
+# init is a separate process from start_web(), which is the only place that
+# exports TRIM_APP_NAME. Pass it explicitly so the authorization query uses the
+# installed app identity even when the platform does not inject TRIM_APPNAME.
+if output=$(TRIM_APP_NAME="nginx-tunnel" "$BIN" init --recover-config 2>&1); then
   printf '%s\n' "$output" >> "$LOG"
 else
   report_failure "nginx-tunnel 初始化失败；保留目录未删除。" "$output"

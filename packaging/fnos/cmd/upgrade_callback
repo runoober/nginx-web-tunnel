@@ -14,7 +14,10 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-if ! "$BIN" init --upgrade-from "${TRIM_OLD_APPVER:-}" >> "$LOG" 2>&1; then
+# init is a separate process from start_web(), which is the only place that
+# exports TRIM_APP_NAME. Pass it explicitly so the authorization query uses the
+# installed app identity even when the platform does not inject TRIM_APPNAME.
+if ! TRIM_APP_NAME="nginx-tunnel" "$BIN" init --upgrade-from "${TRIM_OLD_APPVER:-}" >> "$LOG" 2>&1; then
   [ -n "${TRIM_TEMP_LOGFILE:-}" ] && echo "nginx-tunnel 升级初始化失败，请查看 $LOG" > "$TRIM_TEMP_LOGFILE"
   exit 1
 fi
