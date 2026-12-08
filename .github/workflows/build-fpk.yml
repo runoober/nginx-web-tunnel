@@ -7,6 +7,10 @@ on:
       - 'patches/**'
       - 'packaging/fnos/**'
       - 'scripts/**'
+  schedule:
+    # GitHub cron is UTC. Replaces the old relay from sync-upstream.yml:
+    # this workflow now detects upstream releases and bumps itself in one run.
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -18,6 +22,27 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Need history to diff BEFORE..AFTER for local code changes.
+          fetch-depth: 0
+
+      - name: Reconcile package revision
+        id: reconcile
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: python3 scripts/reconcile-revision.py
+
+      - name: Commit revision bump
+        if: steps.reconcile.outputs.bumped == '1'
+        run: |
+          set -euo pipefail
+          git config user.name "workbuddy-bot"
+          git config user.email "workbuddy-bot@users.noreply.github.com"
+          git add sources.lock
+          git commit -m "chore: bump package revision to ${{ steps.reconcile.outputs.version }}"
+          # GITHUB_TOKEN pushes do not re-trigger workflows, so no loop.
+          git push
 
       - uses: pnpm/action-setup@v6
         with:

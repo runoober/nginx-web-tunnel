@@ -53,12 +53,11 @@ patches/
                                 + /app/nginx-tunnel/tunnel/* 同源反向代理
                                 （→ unix socket，SSE 流式透传）  [Linux 编译通过]
     02-appname-prefix.patch     core 内硬编码 /app/nginx-web → /app/nginx-tunnel
-    03-appname-token.patch      飞牛授权目录查询 appName 取 TRIM_APP_NAME
-                                （修复改名后 HTTP 403）          [vet/build 过]
+    03-appname-token.patch      飞牛授权目录查询 appName 优先取 TRIM_APPNAME
+                                （平台标准变量，回退 TRIM_APP_NAME）[build 过]
 packaging/fnos/                 合并后的 manifest/config/cmd/ui
 .github/workflows/
-  sync-upstream.yml             定时检测上游 commit 并更新 lock
-  build-fpk.yml                 lock/补丁/脚本变更 -> 构建 unsigned FPK
+  build-fpk.yml                 定时/手动/push 触发；内置上游检测+revision bump+构建
 ```
 
 ## 集成架构
@@ -96,17 +95,24 @@ CLOUDFLARE_TUNNEL_SRC=E:/WorkSpace/08_Nas/cloudflare-tunnel \
 产物：`dist/<version>/nginx-tunnel-<version>-<arch>.fpk` + `.sha256`。
 `build.sh` **永不安装**到 NAS。
 
-## 自动更新（只跟版本发布）
+## 自动更新（检测与构建一体）
 
-- `sync-upstream.yml` 每 6 小时 `git ls-remote` 两个上游的分支 HEAD；
-  HEAD 版本号与 `sources.lock` 一致（只是普通代码提交）则**跳过**，
-  上游**发布新版本**（core `VERSION` / tunnel `fpk/manifest` 变化）才更新
-  commit + version 并自动 `package.revision +1`，随后触发构建。
-- push 触发 `build-fpk.yml`（也支持手动 `workflow_dispatch`），
-  构建 unsigned FPK 并上传 artifact。
+- `build-fpk.yml` 三种触发：每 6 小时定时（UTC `17 */6 * * *`）、
+  push 到 `sources.lock`/`patches`/`packaging/fnos`/`scripts`、
+  以及手动 `workflow_dispatch`。
+- 构建第一步 `scripts/reconcile-revision.py` 统一处理版本号：
+  - 上游**发布新版本**（core `VERSION` / tunnel `fpk/manifest` 变化）→
+    更新 commit + version 并 `package.revision +1`；
+  - 本仓库 `patches`/`packaging/fnos`/`scripts` 有改动且本次 push
+    未改 `sources.lock` → `package.revision +1`；
+  - 已自带 `sources.lock` 改动的 push 视为调用方已处理，不重复 +1。
+  -  bump 后同一个 run 内 commit + push `sources.lock`（GITHUB_TOKEN
+    的 push 不触发新 run，无循环），随后继续构建。
 - 上游改动若导致补丁打不上，构建会失败并停止——这是有意为之。
 - FPK 版本号 = `<core VERSION>-<revision>`；fnpack 1.3.3 仅接受
   `x.y.z` / `x.y.z-r`（最多 4 段纯整数，每段 ≤6 位）。
+- 注意：GitHub 定时调度是 best-effort，高峰时会延迟或跳跑；
+  需要立刻出包时用手动 `workflow_dispatch`，不要依赖定时器。
 
 ## FnDepot 外部应用源（V2）
 
