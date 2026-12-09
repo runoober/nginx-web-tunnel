@@ -8,11 +8,17 @@ Bump sources.lock package.revision when either:
 Only code that ends up in the FPK triggers a bump. Documentation-only pushes
 do not. A push that already modifies sources.lock is treated as caller-managed.
 
-With GITHUB_OUTPUT set, emits bumped=<0|1> and version=<x.y.z-r>.
+Also emits `changed`: whether a fresh FPK must be built at all. It is true when
+an upstream release moved, sources.lock changed, integration code changed, or
+FORCE=1 (manual dispatch). Scheduled runs with no upstream movement therefore
+skip the whole build instead of rebuilding/overwriting the same release.
+
+With GITHUB_OUTPUT set, emits bumped=<0|1>, changed=<0|1> and version=<x.y.z-r>.
 
 Environment:
   BEFORE / AFTER   git revisions for this push (GitHub event context)
   GITHUB_OUTPUT    GitHub Actions output file
+  FORCE=1          treat as changed even if nothing moved (workflow_dispatch)
   DRY_RUN=1        print decisions without writing sources.lock
   SKIP_UPSTREAM=1  skip network upstream check (local verification)
 """
@@ -30,6 +36,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 LOCK = ROOT / "sources.lock"
 CODE_PATHS = ["patches", "packaging/fnos", "scripts", ".github/workflows/build-fpk.yml"]
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
+FORCE = os.environ.get("FORCE") == "1"
 
 
 def run(cmd):
@@ -130,6 +137,21 @@ def main():
     if lock_changed:
         print("sources.lock already changed in this push; revision left to caller")
 
+    changed = bool(moved or lock_changed or code_changed or FORCE)
+    if changed:
+        reasons_for_change = []
+        if moved:
+            reasons_for_change.append("upstream " + ", ".join(moved))
+        if lock_changed:
+            reasons_for_change.append("sources.lock changed")
+        if code_changed:
+            reasons_for_change.append("integration code changed")
+        if FORCE:
+            reasons_for_change.append("forced")
+        print("changed:", ", ".join(reasons_for_change))
+    else:
+        print("unchanged: no upstream release, no code change, no lock change")
+
     if bump:
         lock["package"]["revision"] = int(lock["package"]["revision"]) + 1
         for reason in reasons:
@@ -150,6 +172,7 @@ def main():
     if output and not DRY_RUN:
         with open(output, "a", encoding="utf-8") as handle:
             handle.write(f"bumped={1 if bump else 0}\n")
+            handle.write(f"changed={1 if changed else 0}\n")
             handle.write(f"version={version}\n")
 
 
